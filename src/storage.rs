@@ -227,10 +227,20 @@ impl S3Storage {
             region.to_owned(),
         )
         .context("invalid S3 bucket config")?;
+        // No idle connection pooling: reusing a keep-alive connection the
+        // server has meanwhile closed surfaces as "connection closed before
+        // message completed". A blind retry isn't safe here — a retried
+        // conditional PUT whose first attempt actually committed would
+        // misreport Conflict — and registry S3 traffic is far too low for
+        // per-request connection setup to matter.
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .context("building S3 HTTP client")?;
         Ok(Self {
             bucket,
             credentials: Credentials::new(access_key, secret_key),
-            client: reqwest::Client::new(),
+            client,
         })
     }
 
