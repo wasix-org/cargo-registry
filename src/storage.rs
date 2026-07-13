@@ -1,5 +1,5 @@
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
@@ -13,6 +13,32 @@ pub enum CrateDelivery {
     Redirect(String),
 }
 
+/// Opaque version of a stored object, used for conditional writes.
+/// S3 backends use the ETag; the local backend has no equivalent.
+pub type ObjectVersion = String;
+
+/// Precondition for `put_versioned`.
+pub enum Expected {
+    /// Unconditional write.
+    Any,
+    /// The object must not exist yet. Atomic on both backends: O_EXCL create
+    /// locally (a WASI `path_open` oflag — no file-locking API involved,
+    /// which WASIX doesn't have), `If-None-Match: *` on S3.
+    Absent,
+    /// The object must still be at this version. Enforced on S3 via
+    /// `If-Match`; the local backend cannot enforce it (NFS has no
+    /// compare-and-swap) and treats it as `Any` — callers must hold the
+    /// mutation lock, which is the primary guard there.
+    Version(ObjectVersion),
+}
+
+pub enum PutOutcome {
+    Done,
+    /// The precondition failed: the object already exists (`Absent`) or was
+    /// concurrently modified (`Version`).
+    Conflict,
+}
+
 pub enum Storage {
     Local(LocalStorage),
     S3(S3Storage),
@@ -20,16 +46,52 @@ pub enum Storage {
 
 impl Storage {
     pub async fn get(&self, key: &str) -> Result<Option<Bytes>> {
-        match self {
-            Storage::Local(s) => s.get(key).await,
-            Storage::S3(s) => s.get(key).await,
-        }
+        Ok(self.get_versioned(key).await?.map(|(data, _)| data))
     }
 
     pub async fn put(&self, key: &str, data: Bytes) -> Result<()> {
+        match self.put_versioned(key, data, Expected::Any).await? {
+            PutOutcome::Done => Ok(()),
+            PutOutcome::Conflict => unreachable!("unconditional put cannot conflict"),
+        }
+    }
+
+    /// Fetches an object along with its version (S3 ETag; `None` locally).
+    pub async fn get_versioned(&self, key: &str) -> Result<Option<(Bytes, Option<ObjectVersion>)>> {
         match self {
-            Storage::Local(s) => s.put(key, data).await,
-            Storage::S3(s) => s.put(key, data).await,
+            Storage::Local(s) => Ok(s.get(key).await?.map(|d| (d, None))),
+            Storage::S3(s) => s.get_versioned(key).await,
+        }
+    }
+
+    /// Writes an object subject to a precondition; see [`Expected`].
+    pub async fn put_versioned(
+        &self,
+        key: &str,
+        data: Bytes,
+        expected: Expected,
+    ) -> Result<PutOutcome> {
+        match self {
+            Storage::Local(s) => s.put_versioned(key, data, expected).await,
+            Storage::S3(s) => s.put_versioned(key, data, expected).await,
+        }
+    }
+
+    /// Deletes an object. Deleting a missing object is not an error.
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        match self {
+            Storage::Local(s) => s.delete(key).await,
+            Storage::S3(s) => s.delete(key).await,
+        }
+    }
+
+    /// Time since the object was last written (file mtime / S3
+    /// `Last-Modified`), or `None` if it doesn't exist. Backend-clock based,
+    /// so it can't be fooled by a stale writer's clock.
+    pub async fn modified_age(&self, key: &str) -> Result<Option<Duration>> {
+        match self {
+            Storage::Local(s) => s.modified_age(key).await,
+            Storage::S3(s) => s.modified_age(key).await,
         }
     }
 
@@ -74,19 +136,71 @@ impl LocalStorage {
         }
     }
 
-    async fn put(&self, key: &str, data: Bytes) -> Result<()> {
+    async fn put_versioned(&self, key: &str, data: Bytes, expected: Expected) -> Result<PutOutcome> {
         let path = self.resolve(key)?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        // Write to a temp file and rename so concurrent readers never see a
-        // partially written index file.
-        let tmp = path.with_extension("tmp");
-        tokio::fs::write(&tmp, &data)
-            .await
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        tokio::fs::rename(&tmp, &path).await?;
-        Ok(())
+        match expected {
+            // `Version` can't be enforced on a plain (possibly NFS)
+            // filesystem; the mutation lock is the guard on this backend.
+            Expected::Any | Expected::Version(_) => {
+                // Write to a temp file and rename so concurrent readers never
+                // see a partially written index file.
+                let tmp = path.with_extension("tmp");
+                tokio::fs::write(&tmp, &data)
+                    .await
+                    .with_context(|| format!("writing {}", tmp.display()))?;
+                tokio::fs::rename(&tmp, &path).await?;
+                Ok(PutOutcome::Done)
+            }
+            Expected::Absent => {
+                // O_EXCL create: atomic on NFSv3+ and expressible in WASIX
+                // (path_open `excl` oflag) — no file-locking API needed.
+                use tokio::io::AsyncWriteExt;
+                let mut file = match tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .await
+                {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Ok(PutOutcome::Conflict)
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("creating {}", path.display()))
+                    }
+                };
+                file.write_all(&data).await?;
+                file.flush().await?;
+                Ok(PutOutcome::Done)
+            }
+        }
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        let path = self.resolve(key)?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("deleting {}", path.display())),
+        }
+    }
+
+    async fn modified_age(&self, key: &str) -> Result<Option<Duration>> {
+        let path = self.resolve(key)?;
+        let mtime = match tokio::fs::metadata(&path).await {
+            Ok(meta) => meta.modified()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+        };
+        // A file modified "in the future" (clock skew) counts as fresh.
+        Ok(Some(
+            SystemTime::now()
+                .duration_since(mtime)
+                .unwrap_or(Duration::ZERO),
+        ))
     }
 }
 
@@ -120,7 +234,7 @@ impl S3Storage {
         })
     }
 
-    async fn get(&self, key: &str) -> Result<Option<Bytes>> {
+    async fn get_versioned(&self, key: &str) -> Result<Option<(Bytes, Option<ObjectVersion>)>> {
         let url = self
             .bucket
             .get_object(Some(&self.credentials), key)
@@ -130,21 +244,73 @@ impl S3Storage {
             return Ok(None);
         }
         let resp = resp.error_for_status()?;
-        Ok(Some(resp.bytes().await?))
+        // Keep the ETag exactly as served (including quotes) so it can be
+        // echoed back verbatim in an If-Match precondition.
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok(Some((resp.bytes().await?, etag)))
     }
 
-    async fn put(&self, key: &str, data: Bytes) -> Result<()> {
+    async fn put_versioned(&self, key: &str, data: Bytes, expected: Expected) -> Result<PutOutcome> {
+        let mut action = self.bucket.put_object(Some(&self.credentials), key);
+        let precondition: Option<(&str, String)> = match &expected {
+            Expected::Any => None,
+            Expected::Absent => Some(("if-none-match", "*".to_owned())),
+            Expected::Version(etag) => Some(("if-match", etag.clone())),
+        };
+        if let Some((name, value)) = &precondition {
+            action.headers_mut().insert(*name, value.as_str());
+        }
+        let url = action.sign(PRESIGN_TTL);
+        let mut req = self.client.put(url).body(data);
+        if let Some((name, value)) = &precondition {
+            req = req.header(*name, value);
+        }
+        let resp = req.send().await?;
+        // AWS returns 412 for failed preconditions; 409 can occur on
+        // concurrent conditional writes to the same key.
+        if matches!(expected, Expected::Absent | Expected::Version(_))
+            && matches!(resp.status().as_u16(), 412 | 409)
+        {
+            return Ok(PutOutcome::Conflict);
+        }
+        resp.error_for_status()?;
+        Ok(PutOutcome::Done)
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
         let url = self
             .bucket
-            .put_object(Some(&self.credentials), key)
+            .delete_object(Some(&self.credentials), key)
             .sign(PRESIGN_TTL);
-        self.client
-            .put(url)
-            .body(data)
-            .send()
-            .await?
-            .error_for_status()?;
+        self.client.delete(url).send().await?.error_for_status()?;
         Ok(())
+    }
+
+    async fn modified_age(&self, key: &str) -> Result<Option<Duration>> {
+        let url = self
+            .bucket
+            .head_object(Some(&self.credentials), key)
+            .sign(PRESIGN_TTL);
+        let resp = self.client.head(url).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = resp.error_for_status()?;
+        let modified = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| httpdate::parse_http_date(v).ok())
+            .context("S3 HEAD response missing/invalid Last-Modified")?;
+        Ok(Some(
+            SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or(Duration::ZERO),
+        ))
     }
 
     async fn presigned_get(&self, key: &str) -> Result<Option<CrateDelivery>> {
@@ -184,6 +350,45 @@ mod tests {
         }
         // Nothing escaped or landed in the root.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn local_conditional_writes_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::Local(LocalStorage::new(dir.path().to_owned()).unwrap());
+
+        // Absent: first exclusive create wins, second conflicts.
+        assert!(matches!(
+            storage
+                .put_versioned("locks/tokio", Bytes::from_static(b"a"), Expected::Absent)
+                .await
+                .unwrap(),
+            PutOutcome::Done
+        ));
+        assert!(matches!(
+            storage
+                .put_versioned("locks/tokio", Bytes::from_static(b"b"), Expected::Absent)
+                .await
+                .unwrap(),
+            PutOutcome::Conflict
+        ));
+        // The conflicting write didn't touch the content.
+        assert_eq!(&storage.get("locks/tokio").await.unwrap().unwrap()[..], b"a");
+
+        // modified_age: fresh file ≈ 0, missing file = None.
+        let age = storage.modified_age("locks/tokio").await.unwrap().unwrap();
+        assert!(age < Duration::from_secs(5), "{age:?}");
+        assert!(storage.modified_age("locks/other").await.unwrap().is_none());
+
+        // delete is idempotent.
+        storage.delete("locks/tokio").await.unwrap();
+        assert!(storage.get("locks/tokio").await.unwrap().is_none());
+        storage.delete("locks/tokio").await.unwrap();
+
+        // Local backend has no version tokens.
+        storage.put("k", Bytes::from_static(b"v")).await.unwrap();
+        let (_, version) = storage.get_versioned("k").await.unwrap().unwrap();
+        assert!(version.is_none());
     }
 
     #[tokio::test]

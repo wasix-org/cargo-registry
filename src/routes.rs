@@ -13,9 +13,11 @@ use sha2::{Digest, Sha256};
 use crate::auth::{token_matches, TokenHash};
 use crate::index::{
     apply_yank_policy, index_rel_path, is_index_path, parse_index_file, render_index_file,
+    IndexEntry,
 };
+use crate::lock::{self, LockConfig, MutationLock};
 use crate::publish::{parse_publish_body, to_index_entry};
-use crate::storage::{CrateDelivery, Storage};
+use crate::storage::{CrateDelivery, Expected, ObjectVersion, PutOutcome, Storage};
 
 pub const CRATES_IO_INDEX: &str = "https://index.crates.io";
 pub const CRATES_IO_STATIC: &str = "https://static.crates.io/crates";
@@ -29,8 +31,8 @@ pub struct AppState {
     pub base_url: String,
     /// Hashes of tokens accepted for publishing. Empty = publishing disabled.
     pub auth_tokens: Vec<TokenHash>,
-    /// Serializes publishes so concurrent index rewrites can't race.
-    publish_lock: tokio::sync::Mutex<()>,
+    /// Timing for the cross-process, crate-scoped mutation locks.
+    pub lock_cfg: LockConfig,
 }
 
 impl AppState {
@@ -39,8 +41,13 @@ impl AppState {
             storage,
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth_tokens,
-            publish_lock: tokio::sync::Mutex::new(()),
+            lock_cfg: LockConfig::default(),
         }
+    }
+
+    pub fn with_lock_config(mut self, lock_cfg: LockConfig) -> Self {
+        self.lock_cfg = lock_cfg;
+        self
     }
 }
 
@@ -164,33 +171,42 @@ async fn set_yanked(
         Err(e) => return registry_error(StatusCode::BAD_REQUEST, format!("invalid version: {e}")),
     };
 
-    let _guard = state.publish_lock.lock().await;
+    let lock = match lock::acquire(&state.storage, name, &state.lock_cfg).await {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return mutation_busy(name),
+        Err(e) => {
+            tracing::error!("acquiring mutation lock for {name}: {e:#}");
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
+    };
+    let resp = do_set_yanked(state, name, &vers, yanked, &lock).await;
+    lock.release().await;
+    resp
+}
 
+async fn do_set_yanked(
+    state: &AppState,
+    name: &str,
+    vers: &semver::Version,
+    yanked: bool,
+    lock: &MutationLock<'_>,
+) -> Response {
     let index_key = format!("index/{}", index_rel_path(name));
-    let mut entries = match state.storage.get(&index_key).await {
-        Ok(Some(data)) => match parse_index_file(&data) {
-            Ok(entries) => entries,
-            Err(e) => {
-                tracing::error!("corrupt index file {index_key}: {e:#}");
-                return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "corrupt index file");
-            }
-        },
+    let (mut entries, index_version) = match read_index(&state.storage, &index_key).await {
+        Ok(Some((entries, version))) => (entries, version),
         Ok(None) => {
             return registry_error(
                 StatusCode::NOT_FOUND,
                 format!("crate `{name}` not found in the WASIX registry"),
             )
         }
-        Err(e) => {
-            tracing::error!("storage error reading {index_key}: {e:#}");
-            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
-        }
+        Err(resp) => return resp,
     };
 
-    let Some(entry) = entries.iter_mut().find(|e| e.vers == vers) else {
+    let Some(entry) = entries.iter_mut().find(|e| e.vers == *vers) else {
         return registry_error(
             StatusCode::NOT_FOUND,
-            format!("version `{version}` of `{name}` not found"),
+            format!("version `{vers}` of `{name}` not found"),
         );
     };
     entry.yanked = yanked;
@@ -202,12 +218,33 @@ async fn set_yanked(
             return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         }
     };
-    if let Err(e) = state.storage.put(&index_key, rendered.into()).await {
-        tracing::error!("storage error writing {index_key}: {e:#}");
-        return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+
+    if !lock.still_held().await {
+        return mutation_busy(name);
+    }
+    // The index existed (we read it), so `Version` fences on S3 and `Any`
+    // falls back to the lock on the local backend.
+    let expected = match index_version {
+        Some(version) => Expected::Version(version),
+        None => Expected::Any,
+    };
+    match state
+        .storage
+        .put_versioned(&index_key, rendered.into(), expected)
+        .await
+    {
+        Ok(PutOutcome::Done) => {}
+        Ok(PutOutcome::Conflict) => {
+            tracing::warn!("index {index_key} changed under a fenced write; aborting yank");
+            return mutation_busy(name);
+        }
+        Err(e) => {
+            tracing::error!("storage error writing {index_key}: {e:#}");
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
     }
 
-    tracing::info!("{} {name}@{version}", if yanked { "yanked" } else { "unyanked" });
+    tracing::info!("{} {name}@{vers}", if yanked { "yanked" } else { "unyanked" });
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -255,22 +292,69 @@ async fn publish(
         Err(e) => return registry_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
 
-    let _guard = state.publish_lock.lock().await;
-
-    let index_key = format!("index/{}", index_rel_path(&entry.name));
-    let mut entries = match state.storage.get(&index_key).await {
-        Ok(Some(data)) => match parse_index_file(&data) {
-            Ok(entries) => entries,
-            Err(e) => {
-                tracing::error!("corrupt index file {index_key}: {e:#}");
-                return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "corrupt index file");
-            }
-        },
-        Ok(None) => Vec::new(),
+    let lock = match lock::acquire(&state.storage, &entry.name, &state.lock_cfg).await {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return mutation_busy(&entry.name),
         Err(e) => {
-            tracing::error!("storage error reading {index_key}: {e:#}");
+            tracing::error!("acquiring mutation lock for {}: {e:#}", entry.name);
             return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
         }
+    };
+    let resp = do_publish(&state, entry, request.crate_file, &lock).await;
+    lock.release().await;
+    resp
+}
+
+fn mutation_busy(name: &str) -> Response {
+    registry_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("another mutation of `{name}` is in progress; retry shortly"),
+    )
+}
+
+/// Reads a crate's index file along with its version for fenced writes.
+/// `Ok(None)` means the crate has no index file yet.
+async fn read_index(
+    storage: &Storage,
+    index_key: &str,
+) -> Result<Option<(Vec<IndexEntry>, Option<ObjectVersion>)>, Response> {
+    match storage.get_versioned(index_key).await {
+        Ok(Some((data, version))) => match parse_index_file(&data) {
+            Ok(entries) => Ok(Some((entries, version))),
+            Err(e) => {
+                tracing::error!("corrupt index file {index_key}: {e:#}");
+                Err(registry_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "corrupt index file",
+                ))
+            }
+        },
+        Ok(None) => Ok(None),
+        Err(e) => {
+            tracing::error!("storage error reading {index_key}: {e:#}");
+            Err(registry_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage error",
+            ))
+        }
+    }
+}
+
+async fn do_publish(
+    state: &AppState,
+    entry: IndexEntry,
+    crate_file: Bytes,
+    lock: &MutationLock<'_>,
+) -> Response {
+    let index_key = format!("index/{}", index_rel_path(&entry.name));
+    // The fence for the index write: `Absent` when the file doesn't exist
+    // yet, ETag `Version` on S3, and `Any` (lock-guarded) on the local
+    // backend, which has no version tokens.
+    let (mut entries, expected) = match read_index(&state.storage, &index_key).await {
+        Ok(Some((entries, Some(version)))) => (entries, Expected::Version(version)),
+        Ok(Some((entries, None))) => (entries, Expected::Any),
+        Ok(None) => (Vec::new(), Expected::Absent),
+        Err(resp) => return resp,
     };
 
     if entries.iter().any(|e| e.vers == entry.vers) {
@@ -296,16 +380,53 @@ async fn publish(
         }
     };
 
+    // Fence: if we stalled long enough for the lock to be stolen, abort
+    // before touching storage rather than clobber the thief's writes.
+    if !lock.still_held().await {
+        return mutation_busy(&name);
+    }
+
     // Crate file first: an index entry pointing at a missing tarball would
     // break consumers, the reverse is merely unreferenced data.
     let key = crate_key(&name, &vers.to_string());
-    if let Err(e) = state.storage.put(&key, request.crate_file).await {
-        tracing::error!("storage error writing {key}: {e:#}");
-        return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+    let crate_written = state
+        .storage
+        .put_versioned(&key, crate_file.clone(), Expected::Absent)
+        .await;
+    match crate_written {
+        Ok(PutOutcome::Done) => {}
+        Ok(PutOutcome::Conflict) => {
+            // A tarball exists for a version that's not in the index: an
+            // earlier publish died between its two writes. We hold the lock
+            // and verified the index, so replace the orphan.
+            tracing::warn!("replacing orphaned crate file {key}");
+            if let Err(e) = state.storage.put(&key, crate_file).await {
+                tracing::error!("storage error writing {key}: {e:#}");
+                return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+            }
+        }
+        Err(e) => {
+            tracing::error!("storage error writing {key}: {e:#}");
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
     }
-    if let Err(e) = state.storage.put(&index_key, rendered.into()).await {
-        tracing::error!("storage error writing {index_key}: {e:#}");
-        return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+
+    // On S3 the index write is additionally ETag-fenced, fully closing the
+    // stale-lock race there; the local backend relies on the lock.
+    match state
+        .storage
+        .put_versioned(&index_key, rendered.into(), expected)
+        .await
+    {
+        Ok(PutOutcome::Done) => {}
+        Ok(PutOutcome::Conflict) => {
+            tracing::warn!("index {index_key} changed under a fenced write; aborting publish");
+            return mutation_busy(&name);
+        }
+        Err(e) => {
+            tracing::error!("storage error writing {index_key}: {e:#}");
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
     }
 
     tracing::info!("published {name}@{vers}");

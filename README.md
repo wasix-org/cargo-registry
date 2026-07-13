@@ -164,6 +164,28 @@ $ CARGO_REGISTRIES_WASIX_INDEX="sparse+https://registry.wasix.org/" \
 - `cargo publish` to crates.io from behind the overlay still works — cargo
   requires an explicit `--registry` when crates-io is replaced.
 
+## Concurrency
+
+Edge scales instances freely and can share one volume (NFS) or bucket across
+all of them, so mutations are guarded by **cross-process, crate-scoped locks
+held in the storage backend itself** (`locks/{crate}`):
+
+- Acquisition uses the one primitive both backends provide atomically:
+  create-if-absent (`O_EXCL` locally — a WASI `path_open` oflag, no file
+  locking APIs involved; `PUT If-None-Match: *` on S3).
+- Staleness is judged by the backend's own write timestamp (mtime /
+  `Last-Modified`), and locks older than 60s are stolen, so a dead instance
+  can't block a crate forever. Acquirers wait up to 10s, then return 503 for
+  the publisher to retry.
+- TTL stealing can't fully distinguish a dead holder from a stalled one, so
+  holders re-verify ownership immediately before their final write, and on
+  S3 the index write is additionally ETag-fenced (`If-Match`) — which closes
+  that race completely there. The integration tests verify the S3 provider
+  actually honors conditional writes; when pointing at a new provider, make
+  sure the MinIO test suite equivalent passes against it.
+
+Reads never take locks.
+
 ## Endpoints
 
 | Endpoint | Behavior |

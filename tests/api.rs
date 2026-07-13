@@ -235,6 +235,69 @@ async fn corrupt_index_file_fails_publish_cleanly() {
 }
 
 #[tokio::test]
+async fn concurrent_publishes_are_serialized() {
+    let (app, _dir) = test_app();
+
+    // Different versions of the same crate racing: all must land.
+    let (r1, r2, r3) = tokio::join!(
+        publish(&app, "tokio", "1.24.2+wasix.1", TOKEN),
+        publish(&app, "tokio", "1.38.0+wasix.1", TOKEN),
+        publish(&app, "tokio", "2.0.0+wasix.1", TOKEN),
+    );
+    for r in [&r1, &r2, &r3] {
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let resp = get(&app, "/to/ki/tokio").await;
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert_eq!(body.lines().count(), 3, "{body}");
+
+    // The same version racing itself: exactly one wins.
+    let (a, b) = tokio::join!(
+        publish(&app, "dup", "1.0.0+wasix.1", TOKEN),
+        publish(&app, "dup", "1.0.0+wasix.1", TOKEN),
+    );
+    let mut statuses = [a.status().as_u16(), b.status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 400]);
+    let resp = get(&app, "/3/d/dup").await;
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert_eq!(body.lines().count(), 1, "{body}");
+}
+
+/// A dead instance's leftover lock first makes mutations 503, then ages out
+/// and is stolen, after which publishing works again.
+#[tokio::test]
+async fn publish_recovers_from_abandoned_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::Local(LocalStorage::new(dir.path().to_owned()).unwrap());
+    let lock_cfg = wasix_cargo_registry::lock::LockConfig {
+        ttl: std::time::Duration::from_millis(150),
+        acquire_timeout: std::time::Duration::from_millis(50),
+        poll_interval: std::time::Duration::from_millis(10),
+    };
+    let state = Arc::new(
+        AppState::new(storage, BASE.to_owned(), vec![hash_token(TOKEN)])
+            .with_lock_config(lock_cfg),
+    );
+    let app = router(state);
+
+    // Plant a lock as if an instance died mid-mutation.
+    std::fs::create_dir_all(dir.path().join("locks")).unwrap();
+    std::fs::write(dir.path().join("locks/mycrate"), b"dead-instance-id").unwrap();
+
+    // While the lock is fresh, mutations report busy.
+    let resp = publish(&app, "mycrate", "1.0.0+wasix.1", TOKEN).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Once it ages past the TTL, the next mutation steals it and proceeds.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let resp = publish(&app, "mycrate", "1.0.0+wasix.1", TOKEN).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // The lock is released afterwards.
+    assert!(!dir.path().join("locks/mycrate").exists());
+}
+
+#[tokio::test]
 async fn yank_and_unyank() {
     let (app, _dir) = test_app();
     assert_eq!(

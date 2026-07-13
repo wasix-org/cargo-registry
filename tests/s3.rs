@@ -12,8 +12,9 @@ use axum::http::StatusCode;
 use bytes::Bytes;
 use common::*;
 use wasix_cargo_registry::auth::hash_token;
+use wasix_cargo_registry::lock;
 use wasix_cargo_registry::routes::{router, AppState};
-use wasix_cargo_registry::storage::{CrateDelivery, S3Storage, Storage};
+use wasix_cargo_registry::storage::{CrateDelivery, Expected, PutOutcome, S3Storage, Storage};
 
 const ACCESS_KEY: &str = "test-access-key";
 const SECRET_KEY: &str = "test-secret-key";
@@ -133,6 +134,60 @@ async fn s3_backend_end_to_end() {
         }
         CrateDelivery::Bytes(_) => panic!("s3 backend should deliver via presigned redirect"),
     }
+
+    // Conditional writes MUST be honored by the backend — the mutation lock
+    // and index fencing depend on them. If the provider ignores If-None-Match
+    // or If-Match, these assertions fail loudly.
+    assert!(matches!(
+        storage
+            .put_versioned("cond/key", Bytes::from_static(b"first"), Expected::Absent)
+            .await
+            .unwrap(),
+        PutOutcome::Done
+    ));
+    assert!(matches!(
+        storage
+            .put_versioned("cond/key", Bytes::from_static(b"second"), Expected::Absent)
+            .await
+            .unwrap(),
+        PutOutcome::Conflict
+    ));
+    let (data, etag) = storage.get_versioned("cond/key").await.unwrap().unwrap();
+    assert_eq!(&data[..], b"first");
+    let etag = etag.expect("S3 responses carry an ETag");
+    assert!(matches!(
+        storage
+            .put_versioned("cond/key", Bytes::from_static(b"second"), Expected::Version(etag.clone()))
+            .await
+            .unwrap(),
+        PutOutcome::Done
+    ));
+    // The old ETag no longer matches: fenced write conflicts.
+    assert!(matches!(
+        storage
+            .put_versioned("cond/key", Bytes::from_static(b"third"), Expected::Version(etag))
+            .await
+            .unwrap(),
+        PutOutcome::Conflict
+    ));
+    assert_eq!(&storage.get("cond/key").await.unwrap().unwrap()[..], b"second");
+    // Metadata + delete used by lock staleness/steal.
+    assert!(storage.modified_age("cond/key").await.unwrap().is_some());
+    assert!(storage.modified_age("cond/missing").await.unwrap().is_none());
+    storage.delete("cond/key").await.unwrap();
+    assert!(storage.get("cond/key").await.unwrap().is_none());
+
+    // Mutation lock lifecycle on S3.
+    let cfg = lock::LockConfig {
+        ttl: Duration::from_secs(60),
+        acquire_timeout: Duration::from_millis(300),
+        poll_interval: Duration::from_millis(50),
+    };
+    let held = lock::acquire(&storage, "tokio", &cfg).await.unwrap().unwrap();
+    assert!(lock::acquire(&storage, "tokio", &cfg).await.unwrap().is_none());
+    held.release().await;
+    let reacquired = lock::acquire(&storage, "tokio", &cfg).await.unwrap().unwrap();
+    reacquired.release().await;
 
     // Full registry flow on the S3 backend: publish → index → download.
     let state = Arc::new(AppState::new(
