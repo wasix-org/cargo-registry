@@ -14,6 +14,7 @@ use wasix_cargo_registry::storage::{LocalStorage, Storage};
 const BASE: &str = "https://registry.wasix.org";
 
 fn test_app() -> (Router, tempfile::TempDir) {
+    init_tracing();
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::Local(LocalStorage::new(dir.path().to_owned()).unwrap());
     let state = Arc::new(AppState::new(
@@ -56,10 +57,19 @@ async fn unknown_crates_redirect_to_crates_io_index() {
 #[tokio::test]
 async fn non_index_paths_are_not_redirected() {
     let (app, _dir) = test_app();
-    for uri in ["/", "/favicon.ico", "/a/b/c/d", "/xx/yy/tokio", "/index/to/ki/tokio"] {
+    for uri in ["/favicon.ico", "/a/b/c/d", "/xx/yy/tokio", "/index/to/ki/tokio"] {
         let resp = get(&app, uri).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn root_serves_landing_page() {
+    let (app, _dir) = test_app();
+    let resp = get(&app, "/").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert!(body.contains(&format!("sparse+{BASE}/")), "{body}");
 }
 
 #[tokio::test]

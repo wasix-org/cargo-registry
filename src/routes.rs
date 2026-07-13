@@ -53,6 +53,7 @@ impl AppState {
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/", get(root))
         .route("/config.json", get(config_json))
         .route("/api/v1/crates/{name}/{version}/download", get(download))
         .route(
@@ -69,6 +70,31 @@ pub fn router(state: Arc<AppState>) -> Router {
 fn registry_error(status: StatusCode, detail: impl Into<String>) -> Response {
     let body = serde_json::json!({ "errors": [{ "detail": detail.into() }] });
     (status, Json(body)).into_response()
+}
+
+/// Human-facing landing page; also what Edge's post-deploy health probe
+/// hits, so it must return 200.
+async fn root(State(state): State<Arc<AppState>>) -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        format!(
+            "WASIX cargo registry\n\
+             \n\
+             Serves WASIX forks of public crates; everything else is\n\
+             redirected to crates.io. Use it via source replacement in\n\
+             .cargo/config.toml:\n\
+             \n\
+             [source.crates-io]\n\
+             replace-with = \"wasix\"\n\
+             \n\
+             [source.wasix]\n\
+             registry = \"sparse+{}/\"\n\
+             \n\
+             https://github.com/wasix-org/cargo-registry\n",
+            state.base_url
+        ),
+    )
+        .into_response()
 }
 
 async fn config_json(State(state): State<Arc<AppState>>) -> Response {
