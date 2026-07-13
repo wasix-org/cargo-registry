@@ -1,0 +1,176 @@
+# wasix-cargo-registry
+
+An **overlay cargo registry** for WASIX. It hosts WASIX-specific forks of
+public crates and transparently redirects every other request to crates.io,
+so consumers get "forks where they exist, crates.io for the 99% case" from a
+single registry URL — with no per-crate `[patch]` entries.
+
+## How it works
+
+Cargo has no native registry-fallback mechanism, so the overlay presents
+itself as a single [sparse registry](https://doc.rust-lang.org/cargo/reference/registry-index.html#sparse-protocol)
+and does the merging server-side:
+
+- **Index requests** (`/xx/yy/crate-name`): if the crate has WASIX forks, the
+  index file is served from storage; otherwise the request is answered with a
+  `307` redirect to `https://index.crates.io/…`. Cargo follows redirects and
+  forwards `If-None-Match`, so its client-side index caching keeps working.
+- **Downloads** (`/api/v1/crates/{name}/{version}/download`): fork versions
+  (recognizable by their `+wasix.N` suffix) are served from storage (or via a
+  presigned S3 redirect); everything else redirects to
+  `https://static.crates.io/…`.
+- The server never contacts crates.io itself and caches nothing — fallback
+  traffic flows directly between the client and crates.io's CDN.
+
+Consumers wire it in with [source replacement](https://doc.rust-lang.org/cargo/reference/source-replacement.html),
+committed to the project:
+
+```toml
+# .cargo/config.toml
+[source.crates-io]
+replace-with = "wasix"
+
+[source.wasix]
+registry = "sparse+https://registry.wasix.org/"
+```
+
+From then on, forks apply transitively (a fork's dependencies resolve through
+the overlay too) and everything unpatched comes from crates.io.
+
+## Versioning and yank policy
+
+- Every fork is published as `<upstream-version>+wasix.N` (e.g.
+  `1.24.2+wasix.1`); bump `N` for fork revisions.
+- For a forked crate the index contains **only** fork builds, so the resolver
+  can never silently pick an un-WASIX'd upstream release. Build metadata is
+  ignored in semver matching, so `tokio = "1.24"` accepts `1.24.2+wasix.1`.
+- On each publish, all but the highest `+wasix.N` build per upstream base
+  version are marked yanked. New resolutions land on the newest build; old
+  builds stay fetchable through existing lockfiles. The policy never
+  *un*yanks: a manually yanked build stays yanked.
+
+### Publishing a new build of an existing base version
+
+Cargo's pre-publish duplicate check ignores build metadata, so a *live*
+`1.24.2+wasix.1` blocks `cargo publish` of `1.24.2+wasix.2`. Yanked versions
+don't count, so the bump flow is:
+
+```console
+$ cargo yank tokio@1.24.2+wasix.1 --registry wasix
+$ cargo publish --registry wasix
+```
+
+(The server would have yanked `+wasix.1` on publish anyway.)
+
+## Running
+
+```console
+$ cargo run -- --auth-token-hashes <sha256,...>
+```
+
+Every option is a CLI flag with an env-var equivalent (flags win). `--help`
+shows the full list:
+
+| Flag | Env | Default | Meaning |
+|---|---|---|---|
+| `--listen-addr` | `REGISTRY_LISTEN_ADDR` | `0.0.0.0:8000` | Bind address |
+| `--base-url` | `REGISTRY_BASE_URL` | `http://<listen addr>` | External base URL (used in `config.json`) |
+| `--auth-token-hashes` | `REGISTRY_AUTH_TOKEN_HASHES` | *(unset)* | Comma-separated SHA-256 hashes of publish tokens. Unset = mutations disabled |
+| `--storage` | `REGISTRY_STORAGE` | `local` | `local` or `s3` |
+| `--storage-path` | `REGISTRY_STORAGE_PATH` | `./data` | Root directory (local backend) |
+| `--s3-endpoint` | `REGISTRY_S3_ENDPOINT` | — | S3 endpoint URL (required for s3) |
+| `--s3-region` | `REGISTRY_S3_REGION` | — | S3 region (required for s3) |
+| `--s3-bucket` | `REGISTRY_S3_BUCKET` | — | S3 bucket (required for s3) |
+| `--s3-access-key-id` / `--s3-secret-access-key` | `REGISTRY_S3_ACCESS_KEY_ID` / `REGISTRY_S3_SECRET_ACCESS_KEY` | — | S3 credentials (required for s3) |
+
+Invalid values — a plaintext token where a hash belongs, s3 storage without
+credentials — fail at startup, not on first use.
+
+## Tokens
+
+There are no users and no registration: publishing is authorized by bearer
+tokens whose **SHA-256 hashes** are the only thing the server ever stores.
+
+```console
+$ wasix-cargo-registry generate-token
+token (for the publisher's CI secrets, e.g. CARGO_REGISTRIES_WASIX_TOKEN):
+  wasix_31efcc00…
+sha-256 hash (for the server's REGISTRY_AUTH_TOKEN_HASHES, e.g. a Wasmer Edge app secret):
+  e0bcb980…
+```
+
+- the **token** goes into a GitHub Actions secret in the fork repos,
+  consumed as `CARGO_REGISTRIES_WASIX_TOKEN`;
+- the **hash** goes into the `REGISTRY_AUTH_TOKEN_HASHES` app secret on
+  Wasmer Edge (`sha256:`-prefixed values are also accepted).
+
+A leaked server config therefore reveals nothing publishable. Reads never
+require a token (`config.json` doesn't set `auth_required`), which also
+keeps tokens off the redirect path to crates.io.
+
+**Rotation** (zero downtime): `generate-token` again, append the new hash to
+`REGISTRY_AUTH_TOKEN_HASHES`, redeploy, swap the GitHub secret to the new
+token, remove the old hash, redeploy.
+
+On Wasmer Edge, mount a volume and point `REGISTRY_STORAGE_PATH` at it, or
+use the S3 backend (downloads then redirect to presigned URLs instead of
+streaming through the server).
+
+## Building for WASIX
+
+The server dogfoods the fork approach: `Cargo.toml` carries the
+`[patch.crates-io]` git entries for the wasix-org forks (tokio, hyper, tower,
+libc, getrandom, reqwest — mio and socket2 come in as git dependencies of the
+tokio fork, and the reqwest fork wires its whole TLS stack — hyper-rustls,
+rustls, tokio-rustls, webpki-roots — to wasix forks the same way), with exact
+version pins on the direct dependencies. The pins matter: a `[patch]` is only
+used when it provides the highest version satisfying the requirement, so
+caret requirements would silently resolve to newer unpatched crates.io
+releases instead.
+
+Both storage backends work on WASIX, including S3 over HTTPS.
+
+```console
+$ cargo wasix build --release
+$ wasmer run target/wasm32-wasmer-wasi/release/wasix-cargo-registry.wasm \
+    --net --enable-threads \
+    --mapdir /data:/path/to/registry-data \
+    --env REGISTRY_LISTEN_ADDR=0.0.0.0:8000 \
+    --env REGISTRY_BASE_URL=https://registry.wasix.org \
+    --env REGISTRY_AUTH_TOKEN_HASHES=… \
+    --env REGISTRY_STORAGE_PATH=/data
+```
+
+(`cargo wasix build` may warn that `ring v0.17.14` is incompatible — that's
+cargo-wasix's static compatibility list being out of date; ring 0.17.14
+builds and its TLS handshakes work under WASIX.)
+
+Publishing uses the standard cargo API, so fork repos just need:
+
+```console
+$ CARGO_REGISTRIES_WASIX_INDEX="sparse+https://registry.wasix.org/" \
+  CARGO_REGISTRIES_WASIX_TOKEN="…" \
+  cargo publish --registry wasix
+```
+
+## Operational notes
+
+- A `Cargo.lock` produced through the overlay pins `+wasix` versions that
+  only exist here; building without the overlay config fails fast with "no
+  matching package". Commit the `.cargo/config.toml` and build consistently
+  through the overlay.
+- Cargo records the source of overlay-resolved crates as `crates-io` in
+  lockfiles (that's how source replacement works); this is expected.
+- `cargo publish` to crates.io from behind the overlay still works — cargo
+  requires an explicit `--registry` when crates-io is replaced.
+
+## Endpoints
+
+| Endpoint | Behavior |
+|---|---|
+| `GET /config.json` | Sparse-registry config pointing `dl`/`api` at this server |
+| `GET /{index path}` | Fork index file, or 307 to `index.crates.io` |
+| `GET /api/v1/crates/{name}/{version}/download` | Fork tarball (or presigned S3 307), or 307 to `static.crates.io` |
+| `PUT /api/v1/crates/new` | Standard cargo publish (token auth) |
+| `DELETE /api/v1/crates/{name}/{version}/yank` | Yank (token auth) |
+| `PUT /api/v1/crates/{name}/{version}/unyank` | Unyank (token auth) |

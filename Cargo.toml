@@ -1,0 +1,53 @@
+[package]
+name = "wasix-cargo-registry"
+version = "0.1.0"
+edition = "2021"
+description = "Overlay cargo registry: serves WASIX crate forks, redirects everything else to crates.io"
+repository = "https://github.com/wasix-org/cargo-registry"
+license = "MIT"
+
+[dependencies]
+axum = "0.8"
+# Exact pins matching the wasix-org fork branches in [patch.crates-io]: the
+# patch is only used when it provides the highest version satisfying the
+# requirement, so a caret req would resolve to a newer unpatched crates.io
+# release instead. hyper/tower/libc are transitive deps pinned for the same
+# reason.
+tokio = { version = "=1.47.0", features = ["macros", "rt-multi-thread", "net", "fs", "signal"] }
+hyper = "=1.6.0"
+tower = "=0.5.2"
+libc = "=0.2.169"
+clap = { version = "4", features = ["derive", "env"] }
+# Pinned so the wasix-0.3.3 fork in [patch.crates-io] applies.
+getrandom = { version = "=0.3.3", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+bytes = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusty-s3 = "0.8"
+reqwest = { version = "=0.12.22", default-features = false, features = ["rustls-tls"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+
+# WASIX forks of crates that need patching to build for wasm32-wasmer-wasi
+# (same set as other WASIX apps, e.g. phpix). Native builds use the same
+# forks; they only add WASIX support.
+[patch.crates-io]
+libc = { git = "https://github.com/wasix-org/libc.git", branch = "wasix-0.2.169" }
+tokio = { git = "https://github.com/wasix-org/tokio.git", branch = "wasix-1.47.0" }
+hyper = { git = "https://github.com/wasix-org/hyper.git", branch = "wasix-1.6.0" }
+tower = { git = "https://github.com/wasix-org/tower.git", branch = "wasix-0.5.2" }
+tower-layer = { git = "https://github.com/wasix-org/tower.git", branch = "wasix-0.5.2" }
+tower-service = { git = "https://github.com/wasix-org/tower.git", branch = "wasix-0.5.2" }
+getrandom = { git = "https://github.com/wasix-org/getrandom.git", branch = "wasix-0.3.3" }
+# The reqwest fork wires its own TLS stack to the wasix forks (hyper-rustls,
+# rustls, tokio-rustls, webpki-roots, ring) via git dependencies.
+reqwest = { git = "https://github.com/wasix-org/reqwest.git", branch = "wasix-0.12.22" }

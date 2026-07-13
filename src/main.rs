@@ -1,0 +1,167 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use wasix_cargo_registry::auth::{generate_token, parse_token_hash, TokenHash};
+use wasix_cargo_registry::routes::{router, AppState};
+use wasix_cargo_registry::storage::{LocalStorage, S3Storage, Storage};
+
+/// Overlay cargo registry: serves WASIX crate forks, redirects everything
+/// else to crates.io.
+#[derive(Parser)]
+#[command(name = "wasix-cargo-registry", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    serve: ServeArgs,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate a publish token and its SHA-256 hash.
+    ///
+    /// The token goes into the publisher's CI secrets (e.g. a GitHub Actions
+    /// secret consumed as CARGO_REGISTRIES_WASIX_TOKEN); the hash goes into
+    /// the server's --auth-token-hashes configuration (e.g. a Wasmer Edge app
+    /// secret). The server never stores or sees the plaintext token at rest.
+    GenerateToken,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum StorageKind {
+    Local,
+    S3,
+}
+
+#[derive(Parser)]
+struct ServeArgs {
+    /// Address to listen on
+    #[arg(long, env = "REGISTRY_LISTEN_ADDR", default_value = "0.0.0.0:8000")]
+    listen_addr: String,
+
+    /// External base URL of the registry, used in config.json
+    /// [default: http://<listen-addr>]
+    #[arg(long, env = "REGISTRY_BASE_URL")]
+    base_url: Option<String>,
+
+    /// Comma-separated SHA-256 hashes of accepted publish tokens, as printed
+    /// by `generate-token`. When empty, publish/yank are disabled.
+    #[arg(
+        long,
+        env = "REGISTRY_AUTH_TOKEN_HASHES",
+        value_delimiter = ',',
+        value_parser = parse_token_hash_arg
+    )]
+    auth_token_hashes: Vec<TokenHash>,
+
+    /// Storage backend
+    #[arg(long, env = "REGISTRY_STORAGE", value_enum, default_value = "local")]
+    storage: StorageKind,
+
+    /// Root directory for the local storage backend
+    #[arg(long, env = "REGISTRY_STORAGE_PATH", default_value = "./data")]
+    storage_path: PathBuf,
+
+    /// S3 endpoint URL (s3 backend)
+    #[arg(long, env = "REGISTRY_S3_ENDPOINT", required_if_eq("storage", "s3"))]
+    s3_endpoint: Option<String>,
+
+    /// S3 region (s3 backend)
+    #[arg(long, env = "REGISTRY_S3_REGION", required_if_eq("storage", "s3"))]
+    s3_region: Option<String>,
+
+    /// S3 bucket name (s3 backend)
+    #[arg(long, env = "REGISTRY_S3_BUCKET", required_if_eq("storage", "s3"))]
+    s3_bucket: Option<String>,
+
+    /// S3 access key ID (s3 backend)
+    #[arg(long, env = "REGISTRY_S3_ACCESS_KEY_ID", required_if_eq("storage", "s3"))]
+    s3_access_key_id: Option<String>,
+
+    /// S3 secret access key (s3 backend)
+    #[arg(
+        long,
+        env = "REGISTRY_S3_SECRET_ACCESS_KEY",
+        required_if_eq("storage", "s3"),
+        hide_env_values = true
+    )]
+    s3_secret_access_key: Option<String>,
+}
+
+fn parse_token_hash_arg(s: &str) -> Result<TokenHash, String> {
+    parse_token_hash(s).map_err(|e| format!("{e:#}"))
+}
+
+fn build_storage(args: &ServeArgs) -> Result<Storage> {
+    match args.storage {
+        StorageKind::Local => Ok(Storage::Local(LocalStorage::new(
+            args.storage_path.clone(),
+        )?)),
+        // The s3_* args are enforced by required_if_eq, so unwrap is safe.
+        StorageKind::S3 => Ok(Storage::S3(S3Storage::new(
+            args.s3_endpoint.as_deref().unwrap(),
+            args.s3_region.as_deref().unwrap(),
+            args.s3_bucket.as_deref().unwrap(),
+            args.s3_access_key_id.as_deref().unwrap(),
+            args.s3_secret_access_key.as_deref().unwrap(),
+        )?)),
+    }
+}
+
+fn print_generated_token() -> Result<()> {
+    let (token, hash) = generate_token()?;
+    println!("token (for the publisher's CI secrets, e.g. CARGO_REGISTRIES_WASIX_TOKEN):");
+    println!("  {token}");
+    println!();
+    println!("sha-256 hash (for the server's REGISTRY_AUTH_TOKEN_HASHES, e.g. a Wasmer Edge app secret):");
+    println!("  {hash}");
+    println!();
+    println!("Store the token now — it cannot be recovered from the hash.");
+    Ok(())
+}
+
+async fn serve(args: ServeArgs) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    if args.auth_token_hashes.is_empty() {
+        tracing::warn!("no auth token hashes configured; publishing is disabled");
+    }
+    let base_url = args
+        .base_url
+        .clone()
+        .unwrap_or_else(|| format!("http://{}", args.listen_addr));
+
+    let state = Arc::new(AppState::new(
+        build_storage(&args)?,
+        base_url.clone(),
+        args.auth_token_hashes.clone(),
+    ));
+
+    let listener = tokio::net::TcpListener::bind(&args.listen_addr)
+        .await
+        .with_context(|| format!("binding {}", args.listen_addr))?;
+    tracing::info!(
+        "wasix cargo registry listening on {}, base URL {base_url}",
+        args.listen_addr
+    );
+    tracing::info!("index URL for cargo: sparse+{base_url}/");
+    axum::serve(listener, router(state)).await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::GenerateToken) => print_generated_token(),
+        None => serve(cli.serve).await,
+    }
+}
