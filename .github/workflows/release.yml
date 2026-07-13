@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in sync with ci.yml.
+  WASIX_RUST_TOOLCHAIN_TAG: v2026-07-07.3+rust-1.96
+  WASIX_LIBC_SYSROOT_TAG: v2026-07-03.1
+  # Deploy target. TESTING configuration: the staging app on the wasmer.wtf
+  # dev backend. Flip to app.yaml + wasmer.io only once the flow is proven.
+  WASMER_REGISTRY: wasmer.wtf
+  APP_CONFIG: app-dev.yaml
+
+jobs:
+  verify-version:
+    name: Verify version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)
+          echo "tag version: $TAG_VERSION, Cargo.toml version: $CARGO_VERSION"
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "ERROR: tag ($TAG_VERSION) does not match Cargo.toml ($CARGO_VERSION)" >&2
+            exit 1
+          fi
+
+  test:
+    name: Test
+    needs: verify-version
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: Deploy to Wasmer Edge
+    needs: [verify-version, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          wget -q https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz
+          tar -xzf binaryen-version_123-x86_64-linux.tar.gz
+          sudo cp binaryen-version_123/bin/* /usr/bin/
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up wasixcc
+        uses: wasix-org/wasixcc@v0.4.3
+        with:
+          sysroot-tag: ${{ env.WASIX_LIBC_SYSROOT_TAG }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up cargo-wasix
+        uses: wasix-org/cargo-wasix@main
+        with:
+          toolchain-version: ${{ env.WASIX_RUST_TOOLCHAIN_TAG }}
+
+      - name: Install Wasmer CLI
+        uses: wasmerio/setup-wasmer@v3
+        with:
+          version: prerelease
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasix
+
+      - name: Build (WASIX)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: gcc
+        run: cargo wasix build --release
+
+      - name: Deploy
+        env:
+          WASMER_TOKEN: ${{ secrets.WASMER_TOKEN_DEV }}
+        run: |
+          set -euo pipefail
+          if [ "$APP_CONFIG" != "app.yaml" ]; then
+            cp "$APP_CONFIG" app.yaml
+          fi
+          wasmer deploy --registry "$WASMER_REGISTRY" --non-interactive 2>&1 | tee deploy.log
+
+      - name: Smoke test the deployment
+        run: |
+          set -euo pipefail
+          url=$(grep -oE 'Live:\s+https://\S+' deploy.log | grep -oE 'https://\S+')
+          echo "deployed at: $url"
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$url/config.json" || echo 000)
+            [ "$code" = "200" ] && break
+            echo "config.json returned $code; retrying..."
+            sleep 5
+          done
+          [ "$code" = "200" ]
+          curl -s -m 15 "$url/config.json"
+          # Root must be healthy (Edge probes it) and passthrough must work.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$url/")" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$url/to/ki/tokio")" = "307"
