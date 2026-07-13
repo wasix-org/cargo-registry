@@ -169,7 +169,14 @@ impl LocalStorage {
                         return Ok(PutOutcome::Conflict)
                     }
                     Err(e) => {
-                        return Err(e).with_context(|| format!("creating {}", path.display()))
+                        // Wasmer's FS layer (observed on 7.2.0) reports EPERM
+                        // instead of EEXIST when two exclusive creates collide
+                        // in flight. Disambiguate by checking whether the
+                        // winner's file is there now.
+                        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                            return Ok(PutOutcome::Conflict);
+                        }
+                        return Err(e).with_context(|| format!("creating {}", path.display()));
                     }
                 };
                 file.write_all(&data).await?;

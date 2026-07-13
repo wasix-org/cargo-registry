@@ -10,6 +10,17 @@ use tower::ServiceExt;
 
 pub const TOKEN: &str = "test-token";
 
+/// Surfaces the server's tracing output (e.g. the cause behind a 500) in
+/// test failures. Safe to call repeatedly.
+pub fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "error".into()),
+        )
+        .try_init();
+}
+
 pub async fn body_bytes(resp: axum::response::Response) -> Vec<u8> {
     resp.into_body().collect().await.unwrap().to_bytes().to_vec()
 }

@@ -14,6 +14,7 @@ use wasix_cargo_registry::storage::{LocalStorage, Storage};
 const BASE: &str = "https://registry.wasix.org";
 
 fn test_app() -> (Router, tempfile::TempDir) {
+    init_tracing();
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::Local(LocalStorage::new(dir.path().to_owned()).unwrap());
     let state = Arc::new(AppState::new(
