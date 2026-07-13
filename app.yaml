@@ -1,0 +1,16 @@
+kind: wasmer.io/App.v0
+name: cargo-registry
+owner: arshia
+package: .
+domains:
+- registry.wasix.org
+env:
+  REGISTRY_LISTEN_ADDR: 0.0.0.0:80
+  REGISTRY_BASE_URL: https://registry.wasix.org
+  REGISTRY_STORAGE: local
+  REGISTRY_STORAGE_PATH: /data
+  RUST_LOG: info
+volumes:
+- name: registry-data
+  mount: /data
+app_id: da_RrWI0t5UVrDG

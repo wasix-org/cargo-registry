@@ -104,6 +104,15 @@ sha-256 hash (for the server's REGISTRY_AUTH_TOKEN_HASHES, e.g. a Wasmer Edge ap
 - the **hash** goes into the `REGISTRY_AUTH_TOKEN_HASHES` app secret on
   Wasmer Edge (`sha256:`-prefixed values are also accepted).
 
+Secrets are never put in `app.yaml` (which `wasmer deploy` rewrites anyway);
+set them as Edge app secrets once:
+
+```console
+$ wasmer app secrets create REGISTRY_AUTH_TOKEN_HASHES <sha256[,sha256...]>
+$ wasmer app secrets create REGISTRY_S3_ACCESS_KEY_ID <key id>    # s3 backend
+$ wasmer app secrets create REGISTRY_S3_SECRET_ACCESS_KEY <secret> # s3 backend
+```
+
 A leaked server config therefore reveals nothing publishable. Reads never
 require a token (`config.json` doesn't set `auth_required`), which also
 keeps tokens off the redirect path to crates.io.

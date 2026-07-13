@@ -1,0 +1,13 @@
+# Package manifest for the Edge deployment. The app config (app.yaml)
+# references this as an unnamed local package; build the module first with:
+#   cargo wasix build --release
+
+[[module]]
+name = "wasix-cargo-registry"
+source = "./target/wasm32-wasmer-wasi/release/wasix-cargo-registry.wasm"
+abi = "wasi"
+
+[[command]]
+name = "wasix-cargo-registry"
+module = "wasix-cargo-registry"
+runner = "wasi"
