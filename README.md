@@ -94,9 +94,9 @@ tokens whose **SHA-256 hashes** are the only thing the server ever stores.
 ```console
 $ wasix-cargo-registry generate-token
 token (for the publisher's CI secrets, e.g. CARGO_REGISTRIES_WASIX_TOKEN):
-  wasix_31efcc00…
+  wasix_0000…0000
 sha-256 hash (for the server's REGISTRY_AUTH_TOKEN_HASHES, e.g. a Wasmer Edge app secret):
-  e0bcb980…
+  ffff…ffff
 ```
 
 - the **token** goes into a GitHub Actions secret in the fork repos,
