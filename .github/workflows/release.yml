@@ -10,10 +10,10 @@ env:
   # Keep in sync with ci.yml.
   WASIX_RUST_TOOLCHAIN_TAG: v2026-07-07.3+rust-1.96
   WASIX_LIBC_SYSROOT_TAG: v2026-07-03.1
-  # Deploy target. TESTING configuration: the staging app on the wasmer.wtf
-  # dev backend. Flip to app.yaml + wasmer.io only once the flow is proven.
-  WASMER_REGISTRY: wasmer.wtf
-  APP_CONFIG: app-dev.yaml
+  # Deploy target: the production app on wasmer.io. For staging runs, point
+  # these at app-dev.yaml + wasmer.wtf (with the WASMER_TOKEN_DEV secret).
+  WASMER_REGISTRY: wasmer.io
+  APP_CONFIG: app.yaml
 
 jobs:
   verify-version:
@@ -84,7 +84,7 @@ jobs:
 
       - name: Deploy
         env:
-          WASMER_TOKEN: ${{ secrets.WASMER_TOKEN_DEV }}
+          WASMER_TOKEN: ${{ secrets.WASMER_TOKEN }}
         run: |
           set -euo pipefail
           if [ "$APP_CONFIG" != "app.yaml" ]; then
