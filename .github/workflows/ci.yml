@@ -75,9 +75,15 @@ jobs:
           toolchain-version: ${{ env.WASIX_RUST_TOOLCHAIN_TAG }}
 
       - name: Install Wasmer CLI
+        # Pinned: the installer's `prerelease` lookup resolves through an
+        # anonymous GitHub API call that intermittently 404s, and the action
+        # doesn't fail the step when the install fails.
         uses: wasmerio/setup-wasmer@v3
         with:
-          version: prerelease
+          version: v7.2.0
+
+      - name: Verify wasmer installation
+        run: wasmer --version
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
