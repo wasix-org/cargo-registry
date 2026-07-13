@@ -165,3 +165,61 @@ async fn main() -> Result<()> {
         None => serve(cli.serve).await,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Note: clap's env fallbacks read the real process environment, so these
+    // tests assume no REGISTRY_* variables are set while running the suite.
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("wasix-cargo-registry").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn defaults() {
+        let cli = parse(&[]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.serve.listen_addr, "0.0.0.0:8000");
+        assert_eq!(cli.serve.base_url, None);
+        assert!(cli.serve.auth_token_hashes.is_empty());
+        assert!(cli.serve.storage == StorageKind::Local);
+        assert_eq!(cli.serve.storage_path, PathBuf::from("./data"));
+    }
+
+    #[test]
+    fn s3_storage_requires_all_s3_args() {
+        assert!(parse(&["--storage", "s3"]).is_err());
+        assert!(parse(&["--storage", "s3", "--s3-endpoint", "http://x"]).is_err());
+        let cli = parse(&[
+            "--storage", "s3",
+            "--s3-endpoint", "http://x",
+            "--s3-region", "us-east-1",
+            "--s3-bucket", "b",
+            "--s3-access-key-id", "k",
+            "--s3-secret-access-key", "s",
+        ])
+        .unwrap();
+        assert!(cli.serve.storage == StorageKind::S3);
+        // Local storage needs none of them.
+        assert!(parse(&["--storage", "local"]).is_ok());
+    }
+
+    #[test]
+    fn token_hashes_parse_and_reject_plaintext() {
+        let hex64 = "a".repeat(64);
+        let cli = parse(&["--auth-token-hashes", &format!("{hex64},sha256:{hex64}")]).unwrap();
+        assert_eq!(cli.serve.auth_token_hashes.len(), 2);
+        assert_eq!(cli.serve.auth_token_hashes[0], [0xaa; 32]);
+
+        // A plaintext token where a hash belongs fails at parse time.
+        assert!(parse(&["--auth-token-hashes", "wasix_abc123"]).is_err());
+        assert!(parse(&["--auth-token-hashes", "deadbeef"]).is_err());
+    }
+
+    #[test]
+    fn generate_token_subcommand_parses() {
+        let cli = parse(&["generate-token"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::GenerateToken)));
+    }
+}

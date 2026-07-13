@@ -1,0 +1,167 @@
+//! Integration test for the S3 storage backend, against a throwaway MinIO
+//! container. Skips (passing) when docker isn't available so the rest of the
+//! suite stays runnable everywhere.
+
+mod common;
+
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
+use bytes::Bytes;
+use common::*;
+use wasix_cargo_registry::auth::hash_token;
+use wasix_cargo_registry::routes::{router, AppState};
+use wasix_cargo_registry::storage::{CrateDelivery, S3Storage, Storage};
+
+const ACCESS_KEY: &str = "test-access-key";
+const SECRET_KEY: &str = "test-secret-key";
+const BUCKET: &str = "test-registry";
+
+struct Minio {
+    name: String,
+    port: u16,
+}
+
+impl Minio {
+    /// Starts a MinIO container with a fresh bucket. Returns `None` when
+    /// docker is unavailable or MinIO can't be brought up.
+    fn try_start() -> Option<Self> {
+        let docker_ok = Command::new("docker")
+            .arg("version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !docker_ok {
+            return None;
+        }
+
+        let port = free_port();
+        let minio = Self {
+            name: format!("wasix-registry-test-minio-{port}"),
+            port,
+        };
+        let started = Command::new("docker")
+            .args([
+                "run", "-d", "--rm",
+                "--name", &minio.name,
+                "-p", &format!("127.0.0.1:{port}:9000"),
+                "-e", &format!("MINIO_ROOT_USER={ACCESS_KEY}"),
+                "-e", &format!("MINIO_ROOT_PASSWORD={SECRET_KEY}"),
+                "minio/minio", "server", "/data",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !started {
+            return None;
+        }
+        // `mc` fails until the server is ready, so retrying it doubles as the
+        // readiness probe.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            let bucket_ok = Command::new("docker")
+                .args([
+                    "exec", &minio.name, "sh", "-c",
+                    &format!(
+                        "mc alias set local http://127.0.0.1:9000 {ACCESS_KEY} {SECRET_KEY} \
+                         && mc mb --ignore-existing local/{BUCKET}"
+                    ),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if bucket_ok {
+                return Some(minio);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        None
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for Minio {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["stop", "-t", "1", &self.name])
+            .output();
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[tokio::test]
+async fn s3_backend_end_to_end() {
+    let Some(minio) = Minio::try_start() else {
+        eprintln!("SKIPPED s3_backend_end_to_end: docker/MinIO unavailable");
+        return;
+    };
+
+    let storage = Storage::S3(
+        S3Storage::new(&minio.endpoint(), "us-east-1", BUCKET, ACCESS_KEY, SECRET_KEY).unwrap(),
+    );
+
+    // Storage primitives: missing key, round trip, overwrite.
+    assert!(storage.get("index/to/ki/tokio").await.unwrap().is_none());
+    storage.put("some/key", Bytes::from_static(b"hello")).await.unwrap();
+    assert_eq!(&storage.get("some/key").await.unwrap().unwrap()[..], b"hello");
+    storage.put("some/key", Bytes::from_static(b"world")).await.unwrap();
+    assert_eq!(&storage.get("some/key").await.unwrap().unwrap()[..], b"world");
+
+    // Crate delivery: missing → None; present → presigned redirect whose URL
+    // actually serves the bytes (also exercises `+` in the object key).
+    let key = "crates/x/x-1.0.0+wasix.1.crate";
+    assert!(storage.deliver_crate(key).await.unwrap().is_none());
+    storage.put(key, Bytes::from_static(b"raw-tarball")).await.unwrap();
+    match storage.deliver_crate(key).await.unwrap().unwrap() {
+        CrateDelivery::Redirect(url) => {
+            assert!(url.contains("X-Amz-Signature"), "not presigned: {url}");
+            let resp = reqwest::get(&url).await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            assert_eq!(&resp.bytes().await.unwrap()[..], b"raw-tarball");
+        }
+        CrateDelivery::Bytes(_) => panic!("s3 backend should deliver via presigned redirect"),
+    }
+
+    // Full registry flow on the S3 backend: publish → index → download.
+    let state = Arc::new(AppState::new(
+        storage,
+        "http://registry.test".to_owned(),
+        vec![hash_token(TOKEN)],
+    ));
+    let app = router(state);
+
+    let resp = publish(&app, "tokio", "1.24.2+wasix.1", TOKEN).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = get(&app, "/to/ki/tokio").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert!(body.contains("\"vers\":\"1.24.2+wasix.1\""), "{body}");
+
+    let resp = get(&app, "/api/v1/crates/tokio/1.24.2+wasix.1/download").await;
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let fetched = reqwest::get(location(&resp)).await.unwrap();
+    assert_eq!(fetched.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        fetched.bytes().await.unwrap().to_vec(),
+        crate_tarball("tokio", "1.24.2+wasix.1"),
+    );
+
+    // Passthrough behavior is storage-independent but must survive the S3
+    // wiring: unknown crates still redirect to crates.io.
+    let resp = get(&app, "/se/rd/serde").await;
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(location(&resp), "https://index.crates.io/se/rd/serde");
+}

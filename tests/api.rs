@@ -1,15 +1,16 @@
+mod common;
+
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
-use http_body_util::BodyExt;
+use common::*;
 use tower::ServiceExt;
 use wasix_cargo_registry::auth::hash_token;
 use wasix_cargo_registry::routes::{router, AppState};
 use wasix_cargo_registry::storage::{LocalStorage, Storage};
 
-const TOKEN: &str = "test-token";
 const BASE: &str = "https://registry.wasix.org";
 
 fn test_app() -> (Router, tempfile::TempDir) {
@@ -21,65 +22,6 @@ fn test_app() -> (Router, tempfile::TempDir) {
         vec![hash_token(TOKEN)],
     ));
     (router(state), dir)
-}
-
-async fn body_bytes(resp: axum::response::Response) -> Vec<u8> {
-    resp.into_body().collect().await.unwrap().to_bytes().to_vec()
-}
-
-fn publish_body(name: &str, vers: &str) -> Vec<u8> {
-    let meta = serde_json::json!({
-        "name": name,
-        "vers": vers,
-        "deps": [{
-            "name": "libc",
-            "version_req": "^0.2",
-            "features": [],
-            "optional": false,
-            "default_features": true,
-            "target": null,
-            "kind": "normal",
-            "registry": "https://github.com/rust-lang/crates.io-index",
-        }],
-        "features": {},
-        "authors": [],
-        "description": "test",
-    });
-    let json = serde_json::to_vec(&meta).unwrap();
-    let tarball = format!("tarball-of-{name}-{vers}").into_bytes();
-    let mut body = Vec::new();
-    body.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    body.extend_from_slice(&json);
-    body.extend_from_slice(&(tarball.len() as u32).to_le_bytes());
-    body.extend_from_slice(&tarball);
-    body
-}
-
-async fn publish(app: &Router, name: &str, vers: &str, token: &str) -> axum::response::Response {
-    app.clone()
-        .oneshot(
-            Request::put("/api/v1/crates/new")
-                .header(header::AUTHORIZATION, token)
-                .body(Body::from(publish_body(name, vers)))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-}
-
-async fn get(app: &Router, uri: &str) -> axum::response::Response {
-    app.clone()
-        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-}
-
-fn location(resp: &axum::response::Response) -> &str {
-    resp.headers()
-        .get(header::LOCATION)
-        .expect("Location header")
-        .to_str()
-        .unwrap()
 }
 
 #[tokio::test]
@@ -254,6 +196,42 @@ async fn republish_yanks_older_build_and_rejects_duplicates() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = String::from_utf8(body_bytes(resp).await).unwrap();
     assert!(body.contains("already published"), "{body}");
+}
+
+#[tokio::test]
+async fn etag_mismatch_returns_full_body() {
+    let (app, _dir) = test_app();
+    assert_eq!(
+        publish(&app, "mycrate", "1.0.0+wasix.1", TOKEN).await.status(),
+        StatusCode::OK
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/my/cr/mycrate")
+                .header(header::IF_NONE_MATCH, "\"bogus\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!body_bytes(resp).await.is_empty());
+}
+
+#[tokio::test]
+async fn corrupt_index_file_fails_publish_cleanly() {
+    let (app, dir) = test_app();
+    let index_path = dir.path().join("index/ba/dc/badcrate");
+    std::fs::create_dir_all(index_path.parent().unwrap()).unwrap();
+    std::fs::write(&index_path, b"this is not json\n").unwrap();
+
+    // Reads serve the file as-is (cargo surfaces the parse error), but
+    // mutations must refuse to regenerate an index they can't parse.
+    let resp = publish(&app, "badcrate", "1.0.0+wasix.1", TOKEN).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    // The corrupt file was not overwritten.
+    assert_eq!(std::fs::read(&index_path).unwrap(), b"this is not json\n");
 }
 
 #[tokio::test]

@@ -164,3 +164,50 @@ impl S3Storage {
         Ok(Some(CrateDelivery::Redirect(url.to_string())))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_storage_rejects_non_normal_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::Local(LocalStorage::new(dir.path().to_owned()).unwrap());
+        // ("a/./b" is absent: Path::components() normalizes mid-path `./`
+        // away, so it stays inside the root and is allowed.)
+        for key in ["../evil", "/etc/passwd", "a/../../b", "..", "./a"] {
+            assert!(storage.get(key).await.is_err(), "get accepted {key:?}");
+            assert!(
+                storage.put(key, Bytes::from_static(b"x")).await.is_err(),
+                "put accepted {key:?}"
+            );
+        }
+        // Nothing escaped or landed in the root.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn local_storage_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::Local(LocalStorage::new(dir.path().to_owned()).unwrap());
+        assert!(storage.get("index/to/ki/tokio").await.unwrap().is_none());
+        storage
+            .put("crates/x/x-1.0.0+wasix.1.crate", Bytes::from_static(b"data"))
+            .await
+            .unwrap();
+        assert_eq!(
+            &storage.get("crates/x/x-1.0.0+wasix.1.crate").await.unwrap().unwrap()[..],
+            b"data"
+        );
+        assert!(dir.path().join("crates/x/x-1.0.0+wasix.1.crate").is_file());
+        match storage
+            .deliver_crate("crates/x/x-1.0.0+wasix.1.crate")
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            CrateDelivery::Bytes(b) => assert_eq!(&b[..], b"data"),
+            CrateDelivery::Redirect(_) => panic!("local backend must deliver bytes"),
+        }
+    }
+}

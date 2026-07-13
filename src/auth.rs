@@ -55,6 +55,18 @@ mod tests {
     }
 
     #[test]
+    fn matches_any_of_multiple_hashes() {
+        let old = hash_token("old-token");
+        let new = hash_token("new-token");
+        // Both tokens work while rotating.
+        assert!(token_matches("old-token", &[old, new]));
+        assert!(token_matches("new-token", &[old, new]));
+        assert!(!token_matches("other", &[old, new]));
+        // No configured hashes matches nothing.
+        assert!(!token_matches("old-token", &[]));
+    }
+
+    #[test]
     fn parses_hashes_with_and_without_prefix() {
         let hex64 = "a".repeat(64);
         assert!(parse_token_hash(&hex64).is_ok());
