@@ -49,11 +49,29 @@ the overlay too) and everything unpatched comes from crates.io.
   builds stay fetchable through existing lockfiles. The policy never
   *un*yanks: a manually yanked build stays yanked.
 
+### Publishing goes through the forks-only index
+
+`cargo publish` refuses to publish a version that already exists on the
+target index, and that check ignores build metadata. Through the overlay
+root, the crates.io passthrough makes a live upstream `1.24.2` block the
+first `1.24.2+wasix.1` — so publishers point cargo at `/publish/` instead, a
+second sparse-index root that serves exactly the fork builds hosted here and
+404s everything else (it shares `config.json` endpoints with the overlay, so
+publish/yank land on the same API):
+
+```console
+$ CARGO_REGISTRIES_WASIX_INDEX="sparse+https://cargo-registry.wasix.org/publish/" \
+  CARGO_REGISTRIES_WASIX_TOKEN="…" \
+  cargo publish --registry wasix
+```
+
+Consumers must never use `/publish/` — resolution needs the overlay root.
+
 ### Publishing a new build of an existing base version
 
-Cargo's pre-publish duplicate check ignores build metadata, so a *live*
-`1.24.2+wasix.1` blocks `cargo publish` of `1.24.2+wasix.2`. Yanked versions
-don't count, so the bump flow is:
+Through `/publish/`, cargo's duplicate check sees exactly the fork builds,
+so a *live* `1.24.2+wasix.1` blocks `cargo publish` of `1.24.2+wasix.2`.
+Yanked versions don't count, so the bump flow is:
 
 ```console
 $ cargo yank tokio@1.24.2+wasix.1 --registry wasix
@@ -154,13 +172,9 @@ $ wasmer run target/wasm32-wasmer-wasi/release/wasix-cargo-registry.wasm \
 cargo-wasix's static compatibility list being out of date; ring 0.17.14
 builds and its TLS handshakes work under WASIX.)
 
-Publishing uses the standard cargo API, so fork repos just need:
-
-```console
-$ CARGO_REGISTRIES_WASIX_INDEX="sparse+https://cargo-registry.wasix.org/" \
-  CARGO_REGISTRIES_WASIX_TOKEN="…" \
-  cargo publish --registry wasix
-```
+Publishing uses the standard cargo API, so fork repos just need the
+`CARGO_REGISTRIES_WASIX_INDEX`/`CARGO_REGISTRIES_WASIX_TOKEN` env vars shown
+above — with the index pointing at `/publish/`, not the overlay root.
 
 ## Operational notes
 
@@ -206,9 +220,10 @@ sets per route:
   are version-addressed. This is the only bulk-bytes path, so it's where
   caching matters. S3-backend presigned redirects are the exception
   (`private, max-age=0`) — the signed URLs expire.
-- **Index responses carry no cache headers and must stay that way**: index
-  files change on every publish/yank, and a crate's passthrough redirect
-  becomes wrong the moment its first fork is published.
+- **Index responses carry no cache headers and must stay that way** (on both
+  index roots): index files change on every publish/yank, and a crate's
+  passthrough redirect — or its `/publish/` 404 — becomes wrong the moment
+  its first fork is published.
 - Download 404s carry no headers either (a publish makes them valid), and
   `/` + `/config.json` cache for 5 minutes.
 
@@ -222,6 +237,8 @@ cached before its publish was retried).
 |---|---|
 | `GET /config.json` | Sparse-registry config pointing `dl`/`api` at this server |
 | `GET /{index path}` | Fork index file, or 307 to `index.crates.io` |
+| `GET /publish/config.json` | Same config; index root for publishers |
+| `GET /publish/{index path}` | Fork index file, or 404 (no passthrough — keeps cargo's duplicate check working) |
 | `GET /api/v1/crates/{name}/{version}/download` | Fork tarball (or presigned S3 307), or 307 to `static.crates.io` |
 | `PUT /api/v1/crates/new` | Standard cargo publish (token auth) |
 | `DELETE /api/v1/crates/{name}/{version}/yank` | Yank (token auth) |

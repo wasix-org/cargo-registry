@@ -68,6 +68,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(root))
         .route("/config.json", get(config_json))
+        .route("/publish/config.json", get(config_json))
+        .route("/publish/{*path}", get(publish_index))
         .route("/api/v1/crates/{name}/{version}/download", get(download))
         .route(
             "/api/v1/crates/new",
@@ -104,10 +106,14 @@ async fn root(State(state): State<Arc<AppState>>) -> Response {
              replace-with = \"wasix\"\n\
              \n\
              [source.wasix]\n\
-             registry = \"sparse+{}/\"\n\
+             registry = \"sparse+{base}/\"\n\
+             \n\
+             Publishing goes through the forks-only index instead:\n\
+             \n\
+             CARGO_REGISTRIES_WASIX_INDEX=\"sparse+{base}/publish/\"\n\
              \n\
              https://github.com/wasix-org/cargo-registry\n",
-            state.base_url
+            base = state.base_url
         ),
     )
         .into_response()
@@ -124,11 +130,40 @@ async fn config_json(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+/// What an index root answers for crates without local fork builds.
+enum IndexMiss {
+    /// Overlay root (`/`): redirect to the crates.io sparse index.
+    Passthrough,
+    /// Publish root (`/publish/`): plain 404. Publishers point cargo here so
+    /// its pre-publish duplicate check — which ignores build metadata and
+    /// would otherwise see live upstream crates.io versions through the
+    /// passthrough — only ever sees fork builds.
+    NotFound,
+}
+
 /// Serves index files for crates we host; everything else is redirected to
 /// the crates.io sparse index. The registry itself never talks to crates.io.
 async fn index_or_passthrough(State(state): State<Arc<AppState>>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/').to_lowercase();
-    if !is_index_path(&path) {
+    serve_index(&state, &path, &headers, IndexMiss::Passthrough).await
+}
+
+/// The forks-only index for publishers; see [`IndexMiss::NotFound`].
+async fn publish_index(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_index(&state, &path.to_lowercase(), &headers, IndexMiss::NotFound).await
+}
+
+async fn serve_index(
+    state: &AppState,
+    path: &str,
+    headers: &HeaderMap,
+    on_miss: IndexMiss,
+) -> Response {
+    if !is_index_path(path) {
         return registry_error(StatusCode::NOT_FOUND, "not found");
     }
     match state.storage.get(&format!("index/{path}")).await {
@@ -143,7 +178,15 @@ async fn index_or_passthrough(State(state): State<Arc<AppState>>, uri: Uri, head
             }
             ([(header::ETAG, etag)], data).into_response()
         }
-        Ok(None) => Redirect::temporary(&format!("{CRATES_IO_INDEX}/{path}")).into_response(),
+        Ok(None) => match on_miss {
+            IndexMiss::Passthrough => {
+                Redirect::temporary(&format!("{CRATES_IO_INDEX}/{path}")).into_response()
+            }
+            IndexMiss::NotFound => registry_error(
+                StatusCode::NOT_FOUND,
+                "no WASIX fork builds published for this crate",
+            ),
+        },
         Err(e) => {
             tracing::error!("storage error reading index {path}: {e:#}");
             registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error")
@@ -342,6 +385,8 @@ async fn publish(
     let own_urls = vec![
         state.base_url.clone(),
         format!("sparse+{}", state.base_url),
+        format!("{}/publish", state.base_url),
+        format!("sparse+{}/publish", state.base_url),
     ];
     let entry = match to_index_entry(&request.metadata, &request.crate_file, &own_urls) {
         Ok(e) => e,

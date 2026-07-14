@@ -151,6 +151,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         args.listen_addr
     );
     tracing::info!("index URL for cargo: sparse+{base_url}/");
+    tracing::info!("index URL for publishing: sparse+{base_url}/publish/");
     axum::serve(listener, router(state)).await?;
     Ok(())
 }
