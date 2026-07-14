@@ -207,6 +207,13 @@ async fn s3_backend_end_to_end() {
 
     let resp = get(&app, "/api/v1/crates/tokio/1.24.2+wasix.1/download").await;
     assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    // Presigned redirects expire and must never be CDN-cached.
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=0")
+    );
     let fetched = reqwest::get(location(&resp)).await.unwrap();
     assert_eq!(fetched.status(), reqwest::StatusCode::OK);
     assert_eq!(

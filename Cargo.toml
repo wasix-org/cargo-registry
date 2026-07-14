@@ -38,9 +38,8 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
 
-# WASIX forks of crates that need patching to build for wasm32-wasmer-wasi
-# (same set as other WASIX apps, e.g. phpix). Native builds use the same
-# forks; they only add WASIX support.
+# WASIX forks of crates that need patching to build for wasm32-wasmer-wasi.
+# Native builds use the same forks; they only add WASIX support.
 [patch.crates-io]
 libc = { git = "https://github.com/wasix-org/libc.git", branch = "wasix-0.2.169" }
 tokio = { git = "https://github.com/wasix-org/tokio.git", branch = "wasix-1.47.0" }

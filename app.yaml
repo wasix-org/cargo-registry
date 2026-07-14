@@ -1,6 +1,6 @@
 kind: wasmer.io/App.v0
 name: cargo-registry
-owner: arshia
+owner: wasmer
 package: .
 domains:
 - registry.wasix.org
@@ -13,4 +13,6 @@ env:
 volumes:
 - name: registry-data
   mount: /data
-app_id: da_RrWI0t5UVrDG
+capabilities:
+  cdn_cache:
+    enabled: true
