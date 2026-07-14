@@ -87,7 +87,7 @@ jobs:
       - name: Deploy
         env:
           # Org-wide CI-user token for wasmer.io.
-          WASMER_TOKEN: ${{ secrets.PROD_BACKEND_CIUSER_TOKEN }}
+          WASMER_TOKEN: ${{ secrets.WASMER_CIUSER_PROD_TOKEN }}
         run: |
           set -euo pipefail
           wasmer deploy --registry wasmer.io --non-interactive 2>&1 | tee deploy.log
