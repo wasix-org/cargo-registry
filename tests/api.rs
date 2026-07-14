@@ -54,6 +54,55 @@ async fn unknown_crates_redirect_to_crates_io_index() {
     }
 }
 
+/// The publish index must show fork builds and nothing else: cargo's
+/// pre-publish duplicate check ignores build metadata, so any live upstream
+/// version leaking through (as the overlay root's passthrough does) would
+/// block first-time fork publishes.
+#[tokio::test]
+async fn publish_index_serves_forks_and_404s_the_rest() {
+    let (app, _dir) = test_app();
+
+    // Same config.json as the overlay root, so publishes and yanks hit the
+    // same API endpoints.
+    let resp = get(&app, "/publish/config.json").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(json["dl"], format!("{BASE}/api/v1/crates"));
+    assert_eq!(json["api"], BASE);
+
+    // Unknown crates 404 instead of redirecting to crates.io.
+    let resp = get(&app, "/publish/to/ki/tokio").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Once a fork exists, its index file is served identically to the
+    // overlay root's, ETag revalidation included.
+    assert_eq!(
+        publish(&app, "tokio", "1.24.2+wasix.1", TOKEN).await.status(),
+        StatusCode::OK
+    );
+    let resp = get(&app, "/publish/to/ki/tokio").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag = resp.headers().get(header::ETAG).unwrap().clone();
+    let via_publish = body_bytes(resp).await;
+    let via_overlay = body_bytes(get(&app, "/to/ki/tokio").await).await;
+    assert_eq!(via_publish, via_overlay);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/publish/to/ki/tokio")
+                .header(header::IF_NONE_MATCH, etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+    // Junk paths under /publish/ are 404s too.
+    let resp = get(&app, "/publish/not-an-index-path").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn non_index_paths_are_not_redirected() {
     let (app, _dir) = test_app();
@@ -104,11 +153,19 @@ async fn cdn_cache_headers() {
     assert_eq!(cache_control(&resp), None);
     let resp = get(&app, "/api/v1/crates/tokio/9.9.9+wasix.1/download").await;
     assert_eq!(cache_control(&resp), None);
+    // Publish-index responses change on publish/yank like the overlay's, and
+    // its 404s become wrong on a crate's first publish.
+    let resp = get(&app, "/publish/to/ki/tokio").await;
+    assert_eq!(cache_control(&resp), None);
+    let resp = get(&app, "/publish/se/rd/serde").await;
+    assert_eq!(cache_control(&resp), None);
 
     // Briefly cacheable static pages.
     let resp = get(&app, "/").await;
     assert_eq!(cache_control(&resp), Some("public, max-age=300"));
     let resp = get(&app, "/config.json").await;
+    assert_eq!(cache_control(&resp), Some("public, max-age=300"));
+    let resp = get(&app, "/publish/config.json").await;
     assert_eq!(cache_control(&resp), Some("public, max-age=300"));
 }
 
