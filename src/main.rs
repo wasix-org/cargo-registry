@@ -10,7 +10,7 @@ use wasix_cargo_registry::storage::{LocalStorage, S3Storage, Storage};
 /// Overlay cargo registry: serves WASIX crate forks, redirects everything
 /// else to crates.io.
 #[derive(Parser)]
-#[command(name = "wasix-cargo-registry", version, about)]
+#[command(name = "wasix-cargo-registry", version, about, subcommand_negates_reqs = true)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -43,8 +43,7 @@ struct ServeArgs {
     listen_addr: String,
 
     /// External base URL of the registry, used in config.json
-    /// [default: http://<listen-addr>]
-    #[arg(long, env = "REGISTRY_BASE_URL")]
+    #[arg(long, env = "REGISTRY_BASE_URL", required = true)]
     base_url: Option<String>,
 
     /// Comma-separated SHA-256 hashes of accepted publish tokens, as printed
@@ -134,10 +133,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
     if args.auth_token_hashes.is_empty() {
         tracing::warn!("no auth token hashes configured; publishing is disabled");
     }
-    let base_url = args
-        .base_url
-        .clone()
-        .unwrap_or_else(|| format!("http://{}", args.listen_addr));
+    // `required = true` + `subcommand_negates_reqs`: clap guarantees this is
+    // Some whenever we're serving.
+    let base_url = args.base_url.clone().expect("clap enforces --base-url");
 
     let state = Arc::new(AppState::new(
         build_storage(&args)?,
@@ -176,12 +174,26 @@ mod tests {
         Cli::try_parse_from(std::iter::once("wasix-cargo-registry").chain(args.iter().copied()))
     }
 
+    /// Like `parse`, but with the required --base-url filled in.
+    fn parse_serve(args: &[&str]) -> Result<Cli, clap::Error> {
+        let base = ["--base-url", "https://registry.example.com"];
+        parse(&[&base[..], args].concat())
+    }
+
+    #[test]
+    fn base_url_is_required() {
+        assert!(parse(&[]).is_err());
+    }
+
     #[test]
     fn defaults() {
-        let cli = parse(&[]).unwrap();
+        let cli = parse_serve(&[]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.serve.listen_addr, "0.0.0.0:8000");
-        assert_eq!(cli.serve.base_url, None);
+        assert_eq!(
+            cli.serve.base_url.as_deref(),
+            Some("https://registry.example.com")
+        );
         assert!(cli.serve.auth_token_hashes.is_empty());
         assert!(cli.serve.storage == StorageKind::Local);
         assert_eq!(cli.serve.storage_path, PathBuf::from("./data"));
@@ -189,9 +201,9 @@ mod tests {
 
     #[test]
     fn s3_storage_requires_all_s3_args() {
-        assert!(parse(&["--storage", "s3"]).is_err());
-        assert!(parse(&["--storage", "s3", "--s3-endpoint", "http://x"]).is_err());
-        let cli = parse(&[
+        assert!(parse_serve(&["--storage", "s3"]).is_err());
+        assert!(parse_serve(&["--storage", "s3", "--s3-endpoint", "http://x"]).is_err());
+        let cli = parse_serve(&[
             "--storage", "s3",
             "--s3-endpoint", "http://x",
             "--s3-region", "us-east-1",
@@ -202,19 +214,20 @@ mod tests {
         .unwrap();
         assert!(cli.serve.storage == StorageKind::S3);
         // Local storage needs none of them.
-        assert!(parse(&["--storage", "local"]).is_ok());
+        assert!(parse_serve(&["--storage", "local"]).is_ok());
     }
 
     #[test]
     fn token_hashes_parse_and_reject_plaintext() {
         let hex64 = "a".repeat(64);
-        let cli = parse(&["--auth-token-hashes", &format!("{hex64},sha256:{hex64}")]).unwrap();
+        let cli =
+            parse_serve(&["--auth-token-hashes", &format!("{hex64},sha256:{hex64}")]).unwrap();
         assert_eq!(cli.serve.auth_token_hashes.len(), 2);
         assert_eq!(cli.serve.auth_token_hashes[0], [0xaa; 32]);
 
         // A plaintext token where a hash belongs fails at parse time.
-        assert!(parse(&["--auth-token-hashes", "wasix_abc123"]).is_err());
-        assert!(parse(&["--auth-token-hashes", "deadbeef"]).is_err());
+        assert!(parse_serve(&["--auth-token-hashes", "wasix_abc123"]).is_err());
+        assert!(parse_serve(&["--auth-token-hashes", "deadbeef"]).is_err());
     }
 
     #[test]

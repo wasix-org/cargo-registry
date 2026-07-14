@@ -11,7 +11,7 @@ use wasix_cargo_registry::auth::hash_token;
 use wasix_cargo_registry::routes::{router, AppState};
 use wasix_cargo_registry::storage::{LocalStorage, Storage};
 
-const BASE: &str = "https://registry.wasix.org";
+const BASE: &str = "https://registry.example.com";
 
 fn test_app() -> (Router, tempfile::TempDir) {
     init_tracing();
