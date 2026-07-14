@@ -31,7 +31,7 @@ committed to the project:
 replace-with = "wasix"
 
 [source.wasix]
-registry = "sparse+https://registry.wasix.org/"
+registry = "sparse+https://cargo-registry.wasix.org/"
 ```
 
 From then on, forks apply transitively (a fork's dependencies resolve through
@@ -65,7 +65,7 @@ $ cargo publish --registry wasix
 ## Running
 
 ```console
-$ cargo run -- --auth-token-hashes <sha256,...>
+$ cargo run -- --base-url http://localhost:8000 --auth-token-hashes <sha256,...>
 ```
 
 Every option is a CLI flag with an env-var equivalent (flags win). `--help`
@@ -74,7 +74,7 @@ shows the full list:
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `--listen-addr` | `REGISTRY_LISTEN_ADDR` | `0.0.0.0:8000` | Bind address |
-| `--base-url` | `REGISTRY_BASE_URL` | `http://<listen addr>` | External base URL (used in `config.json`) |
+| `--base-url` | `REGISTRY_BASE_URL` | *(required)* | External base URL (used in `config.json`) |
 | `--auth-token-hashes` | `REGISTRY_AUTH_TOKEN_HASHES` | *(unset)* | Comma-separated SHA-256 hashes of publish tokens. Unset = mutations disabled |
 | `--storage` | `REGISTRY_STORAGE` | `local` | `local` or `s3` |
 | `--storage-path` | `REGISTRY_STORAGE_PATH` | `./data` | Root directory (local backend) |
@@ -145,7 +145,7 @@ $ wasmer run target/wasm32-wasmer-wasi/release/wasix-cargo-registry.wasm \
     --net --enable-threads \
     --mapdir /data:/path/to/registry-data \
     --env REGISTRY_LISTEN_ADDR=0.0.0.0:8000 \
-    --env REGISTRY_BASE_URL=https://registry.wasix.org \
+    --env REGISTRY_BASE_URL=https://cargo-registry.wasix.org \
     --env REGISTRY_AUTH_TOKEN_HASHES=… \
     --env REGISTRY_STORAGE_PATH=/data
 ```
@@ -157,7 +157,7 @@ builds and its TLS handshakes work under WASIX.)
 Publishing uses the standard cargo API, so fork repos just need:
 
 ```console
-$ CARGO_REGISTRIES_WASIX_INDEX="sparse+https://registry.wasix.org/" \
+$ CARGO_REGISTRIES_WASIX_INDEX="sparse+https://cargo-registry.wasix.org/" \
   CARGO_REGISTRIES_WASIX_TOKEN="…" \
   cargo publish --registry wasix
 ```

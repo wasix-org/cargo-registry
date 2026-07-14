@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(req.metadata.name, "tokio");
         assert_eq!(&req.crate_file[..], b"fake-tarball");
 
-        let own = vec!["sparse+https://registry.wasix.org/".to_string()];
+        let own = vec!["sparse+https://registry.example.com/".to_string()];
         let entry = to_index_entry(&req.metadata, &req.crate_file, &own).unwrap();
         assert_eq!(entry.vers.to_string(), "1.24.2+wasix.1");
         // crates.io dep normalized to same-registry

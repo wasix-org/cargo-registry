@@ -3,10 +3,10 @@ name: cargo-registry
 owner: wasmer
 package: .
 domains:
-- registry.wasix.org
+- cargo-registry.wasix.org
 env:
   REGISTRY_LISTEN_ADDR: 0.0.0.0:80
-  REGISTRY_BASE_URL: https://registry.wasix.org
+  REGISTRY_BASE_URL: https://cargo-registry.wasix.org
   REGISTRY_STORAGE: local
   REGISTRY_STORAGE_PATH: /data
   RUST_LOG: info
