@@ -195,6 +195,27 @@ held in the storage backend itself** (`locks/{crate}`):
 
 Reads never take locks.
 
+## CDN caching
+
+The Edge CDN cache is enabled in `app.yaml` (`capabilities.cdn_cache`) and
+only stores responses with explicit `Cache-Control` headers, which the server
+sets per route:
+
+- **Downloads are immutable** (`public, max-age=31536000`): a published
+  `name@version` never changes, and passthrough 307s to `static.crates.io`
+  are version-addressed. This is the only bulk-bytes path, so it's where
+  caching matters. S3-backend presigned redirects are the exception
+  (`private, max-age=0`) — the signed URLs expire.
+- **Index responses carry no cache headers and must stay that way**: index
+  files change on every publish/yank, and a crate's passthrough redirect
+  becomes wrong the moment its first fork is published.
+- Download 404s carry no headers either (a publish makes them valid), and
+  `/` + `/config.json` cache for 5 minutes.
+
+Each deploy starts a fresh cache namespace; `wasmer app cdn purge` clears it
+manually (useful in the unlikely event an orphaned tarball was fetched and
+cached before its publish was retried).
+
 ## Endpoints
 
 | Endpoint | Behavior |

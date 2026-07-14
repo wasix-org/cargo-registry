@@ -25,6 +25,19 @@ pub const CRATES_IO_STATIC: &str = "https://static.crates.io/crates";
 /// Crates bigger than this are rejected at publish time.
 const MAX_PUBLISH_BYTES: usize = 64 * 1024 * 1024;
 
+/// CDN cache policy (Edge only caches responses that carry explicit
+/// Cache-Control headers, so omitting them means "never cached"):
+///
+/// - Crate downloads are immutable — a published name@version never changes
+///   (republishing requires a new `+wasix.N`) and the passthrough redirect
+///   target is version-addressed — so both cache for a year.
+/// - Index files must NEVER carry cache headers: they are rewritten by every
+///   publish/yank, and a crate's passthrough redirect becomes wrong the
+///   moment its first fork is published.
+/// - Download 404s carry no headers either: a publish makes them valid.
+const CACHE_IMMUTABLE: &str = "public, max-age=31536000";
+const CACHE_STATIC: &str = "public, max-age=300";
+
 pub struct AppState {
     pub storage: Storage,
     /// External base URL of this registry, without a trailing slash.
@@ -76,7 +89,10 @@ fn registry_error(status: StatusCode, detail: impl Into<String>) -> Response {
 /// hits, so it must return 200.
 async fn root(State(state): State<Arc<AppState>>) -> Response {
     (
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [
+            (header::CACHE_CONTROL, CACHE_STATIC),
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+        ],
         format!(
             "WASIX cargo registry\n\
              \n\
@@ -98,11 +114,14 @@ async fn root(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn config_json(State(state): State<Arc<AppState>>) -> Response {
-    Json(serde_json::json!({
-        "dl": format!("{}/api/v1/crates", state.base_url),
-        "api": state.base_url,
-    }))
-    .into_response()
+    (
+        [(header::CACHE_CONTROL, CACHE_STATIC)],
+        Json(serde_json::json!({
+            "dl": format!("{}/api/v1/crates", state.base_url),
+            "api": state.base_url,
+        })),
+    )
+        .into_response()
 }
 
 /// Serves index files for crates we host; everything else is redirected to
@@ -145,16 +164,27 @@ async fn download(
     // Fork versions always carry the +wasix suffix, so the version string
     // alone tells us whether the tarball lives here or on crates.io.
     if !version.contains("+wasix") {
-        return Redirect::temporary(&format!("{CRATES_IO_STATIC}/{name}/{name}-{version}.crate"))
+        return (
+            [(header::CACHE_CONTROL, CACHE_IMMUTABLE)],
+            Redirect::temporary(&format!("{CRATES_IO_STATIC}/{name}/{name}-{version}.crate")),
+        )
             .into_response();
     }
     match state.storage.deliver_crate(&crate_key(&name, &version)).await {
         Ok(Some(CrateDelivery::Bytes(data))) => (
-            [(header::CONTENT_TYPE, "application/octet-stream")],
+            [
+                (header::CACHE_CONTROL, CACHE_IMMUTABLE),
+                (header::CONTENT_TYPE, "application/octet-stream"),
+            ],
             data,
         )
             .into_response(),
-        Ok(Some(CrateDelivery::Redirect(url))) => Redirect::temporary(&url).into_response(),
+        Ok(Some(CrateDelivery::Redirect(url))) => (
+            // Presigned URLs expire; never let a CDN serve one past its TTL.
+            [(header::CACHE_CONTROL, "private, max-age=0")],
+            Redirect::temporary(&url),
+        )
+            .into_response(),
         Ok(None) => registry_error(
             StatusCode::NOT_FOUND,
             format!("crate `{name}@{version}` not found in the WASIX registry"),

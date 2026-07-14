@@ -72,6 +72,46 @@ async fn root_serves_landing_page() {
     assert!(body.contains(&format!("sparse+{BASE}/")), "{body}");
 }
 
+fn cache_control(resp: &axum::response::Response) -> Option<&str> {
+    resp.headers()
+        .get(header::CACHE_CONTROL)
+        .map(|v| v.to_str().unwrap())
+}
+
+/// CDN cache policy: immutable download responses are cacheable, everything
+/// whose content can change on publish/yank must carry no cache headers
+/// (Edge only caches responses with explicit Cache-Control).
+#[tokio::test]
+async fn cdn_cache_headers() {
+    let (app, _dir) = test_app();
+    assert_eq!(
+        publish(&app, "tokio", "1.24.2+wasix.1", TOKEN).await.status(),
+        StatusCode::OK
+    );
+
+    // Immutable: fork download bytes and version-addressed passthrough 307s.
+    let resp = get(&app, "/api/v1/crates/tokio/1.24.2+wasix.1/download").await;
+    assert_eq!(cache_control(&resp), Some("public, max-age=31536000"));
+    let resp = get(&app, "/api/v1/crates/serde/1.0.200/download").await;
+    assert_eq!(cache_control(&resp), Some("public, max-age=31536000"));
+
+    // Never cached: index files (rewritten by publish/yank), index
+    // passthrough 307s (wrong once a fork exists), download 404s (valid
+    // after a publish).
+    let resp = get(&app, "/to/ki/tokio").await;
+    assert_eq!(cache_control(&resp), None);
+    let resp = get(&app, "/se/rd/serde").await;
+    assert_eq!(cache_control(&resp), None);
+    let resp = get(&app, "/api/v1/crates/tokio/9.9.9+wasix.1/download").await;
+    assert_eq!(cache_control(&resp), None);
+
+    // Briefly cacheable static pages.
+    let resp = get(&app, "/").await;
+    assert_eq!(cache_control(&resp), Some("public, max-age=300"));
+    let resp = get(&app, "/config.json").await;
+    assert_eq!(cache_control(&resp), Some("public, max-age=300"));
+}
+
 #[tokio::test]
 async fn publish_requires_valid_token() {
     let (app, _dir) = test_app();

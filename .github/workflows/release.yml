@@ -10,10 +10,6 @@ env:
   # Keep in sync with ci.yml.
   WASIX_RUST_TOOLCHAIN_TAG: v2026-07-07.3+rust-1.96
   WASIX_LIBC_SYSROOT_TAG: v2026-07-03.1
-  # Deploy target: the production app on wasmer.io. For staging runs, point
-  # these at app-dev.yaml + wasmer.wtf (with the WASMER_TOKEN_DEV secret).
-  WASMER_REGISTRY: wasmer.io
-  APP_CONFIG: app.yaml
 
 jobs:
   verify-version:
@@ -90,13 +86,11 @@ jobs:
 
       - name: Deploy
         env:
-          WASMER_TOKEN: ${{ secrets.WASMER_TOKEN }}
+          # Org-wide CI-user token for wasmer.io.
+          WASMER_TOKEN: ${{ secrets.PROD_BACKEND_CIUSER_TOKEN }}
         run: |
           set -euo pipefail
-          if [ "$APP_CONFIG" != "app.yaml" ]; then
-            cp "$APP_CONFIG" app.yaml
-          fi
-          wasmer deploy --registry "$WASMER_REGISTRY" --non-interactive 2>&1 | tee deploy.log
+          wasmer deploy --registry wasmer.io --non-interactive 2>&1 | tee deploy.log
 
       - name: Smoke test the deployment
         run: |
