@@ -484,9 +484,8 @@ async fn yank_and_unyank() {
 
 /// Spawns a mock upstream sparse index serving `body` for every request and
 /// counting hits. Returns (base_url, hit_counter). Needs a real TCP
-/// listener, which the WASIX test runner doesn't provide — the tests using
-/// it are host-only.
-#[cfg(not(target_os = "wasi"))]
+/// listener: WASIX test runs must pass networking through to wasmer
+/// (`-W,--net` in CI).
 async fn mock_upstream(body: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     use axum::routing::any;
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -498,13 +497,17 @@ async fn mock_upstream(body: &'static str) -> (String, Arc<std::sync::atomic::At
             body
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    // An ephemeral `:0` bind would be nicer, but wasmer's virtual socket
+    // layer reports `0.0.0.0:0` from local_addr, so use a fixed obscure port
+    // that works on both the host and under WASIX.
+    const MOCK_UPSTREAM_PORT: u16 = 49173;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", MOCK_UPSTREAM_PORT))
+        .await
+        .unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}"), hits)
+    (format!("http://127.0.0.1:{MOCK_UPSTREAM_PORT}"), hits)
 }
 
-#[cfg(not(target_os = "wasi"))]
 const UPSTREAM_SOCKET2: &str = concat!(
     r#"{"name":"socket2","vers":"0.4.0","deps":[],"cksum":"aa","features":{},"yanked":false}"#,
     "\n",
@@ -545,7 +548,6 @@ async fn put_shadow_limit(
         .unwrap()
 }
 
-#[cfg(not(target_os = "wasi"))]
 #[tokio::test]
 async fn shadow_limit_merges_upstream_above_limit() {
     let (upstream, hits) = mock_upstream(UPSTREAM_SOCKET2).await;

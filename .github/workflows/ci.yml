@@ -127,7 +127,9 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: gcc
           RUST_BACKTRACE: 1
-        run: cargo wasix test --release -- --nocapture
+        # -W,--net: the shadow-limit tests bind a mock upstream index
+        # listener, so wasmer needs networking enabled.
+        run: cargo wasix test --release -W,--net -- --nocapture
 
       - name: Smoke test the binary
         run: |
