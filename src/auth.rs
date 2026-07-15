@@ -26,7 +26,7 @@ pub fn token_matches(provided: &str, accepted: &[TokenHash]) -> bool {
     // Comparing digests rather than plaintext keeps the comparison time from
     // leaking token prefixes.
     let provided = hash_token(provided);
-    accepted.iter().any(|h| *h == provided)
+    accepted.contains(&provided)
 }
 
 /// Generates a fresh token and its hash: the token goes into the publisher's

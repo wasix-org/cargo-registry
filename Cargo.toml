@@ -1,6 +1,6 @@
 [package]
 name = "wasix-cargo-registry"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Overlay cargo registry: serves WASIX crate forks, redirects everything else to crates.io"
 repository = "https://github.com/wasix-org/cargo-registry"
