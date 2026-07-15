@@ -44,10 +44,42 @@ the overlay too) and everything unpatched comes from crates.io.
 - For a forked crate the index contains **only** fork builds, so the resolver
   can never silently pick an un-WASIX'd upstream release. Build metadata is
   ignored in semver matching, so `tokio = "1.24"` accepts `1.24.2+wasix.1`.
+  A [shadow limit](#shadow-limits) relaxes this per crate for upstream
+  versions known to support WASIX natively.
 - On each publish, all but the highest `+wasix.N` build per upstream base
   version are marked yanked. New resolutions land on the newest build; old
   builds stay fetchable through existing lockfiles. The policy never
   *un*yanks: a manually yanked build stays yanked.
+
+### Shadow limits
+
+Full shadowing is wrong for a crate once upstream gains native WASIX support
+at some version (e.g. ring from 0.17): every newer upstream release would
+need a redundant fork build. A **shadow limit** caps the shadowing instead:
+set it to the first upstream release that works on WASIX. Fork builds stay
+authoritative below the limit, and upstream versions at or above it are
+merged into the served index straight from the crates.io sparse index (an
+upstream entry whose base version collides with a fork build is dropped —
+the fork wins).
+
+```console
+$ wasix-cargo-registry shadow-limit set ring 0.17.0 \
+    --registry-url https://…    # token via --token or REGISTRY_TOKEN
+$ wasix-cargo-registry shadow-limit list --registry-url https://…
+$ wasix-cargo-registry shadow-limit clear ring --registry-url https://…
+```
+
+Limits live in storage (`shadow-limits.json`) and are cached in process for
+60 s; upstream index data is fetched lazily and cached per crate for one
+hour, so new upstream releases appear within the hour and a limited crate
+costs at most one upstream fetch per hour per instance. If the upstream
+fetch fails, the server serves stale data when it has some and fork builds
+only otherwise, retrying after 60 s — never an error. Downloads need no
+changes: merged upstream versions carry no `+wasix` suffix, so they already
+redirect to `static.crates.io`. The `/publish/` index ignores limits — it
+stays forks-only so cargo's pre-publish duplicate check keeps working. This
+is the one deliberate exception to "the server never talks to crates.io",
+and it only applies to crates with a limit set.
 
 ### Publishing goes through the forks-only index
 
@@ -94,6 +126,7 @@ shows the full list:
 | `--listen-addr` | `REGISTRY_LISTEN_ADDR` | `0.0.0.0:8000` | Bind address |
 | `--base-url` | `REGISTRY_BASE_URL` | *(required)* | External base URL (used in `config.json`) |
 | `--auth-token-hashes` | `REGISTRY_AUTH_TOKEN_HASHES` | *(unset)* | Comma-separated SHA-256 hashes of publish tokens. Unset = mutations disabled |
+| `--crates-io-index-url` | `REGISTRY_CRATES_IO_INDEX` | `https://index.crates.io` | Upstream sparse index (passthrough + shadow-limit merges) |
 | `--storage` | `REGISTRY_STORAGE` | `local` | `local` or `s3` |
 | `--storage-path` | `REGISTRY_STORAGE_PATH` | `./data` | Root directory (local backend) |
 | `--s3-endpoint` | `REGISTRY_S3_ENDPOINT` | — | S3 endpoint URL (required for s3) |
@@ -236,3 +269,6 @@ cached before its publish was retried).
 | `PUT /api/v1/crates/new` | Standard cargo publish (token auth) |
 | `DELETE /api/v1/crates/{name}/{version}/yank` | Yank (token auth) |
 | `PUT /api/v1/crates/{name}/{version}/unyank` | Unyank (token auth) |
+| `PUT /api/v1/crates/{name}/shadow-limit` | Set a shadow limit (token auth) |
+| `DELETE /api/v1/crates/{name}/shadow-limit` | Clear a shadow limit (token auth) |
+| `GET /api/v1/shadow-limits` | List all shadow limits |
