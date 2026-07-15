@@ -483,7 +483,10 @@ async fn yank_and_unyank() {
 }
 
 /// Spawns a mock upstream sparse index serving `body` for every request and
-/// counting hits. Returns (base_url, hit_counter).
+/// counting hits. Returns (base_url, hit_counter). Needs a real TCP
+/// listener, which the WASIX test runner doesn't provide — the tests using
+/// it are host-only.
+#[cfg(not(target_os = "wasi"))]
 async fn mock_upstream(body: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     use axum::routing::any;
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -501,6 +504,7 @@ async fn mock_upstream(body: &'static str) -> (String, Arc<std::sync::atomic::At
     (format!("http://{addr}"), hits)
 }
 
+#[cfg(not(target_os = "wasi"))]
 const UPSTREAM_SOCKET2: &str = concat!(
     r#"{"name":"socket2","vers":"0.4.0","deps":[],"cksum":"aa","features":{},"yanked":false}"#,
     "\n",
@@ -541,6 +545,7 @@ async fn put_shadow_limit(
         .unwrap()
 }
 
+#[cfg(not(target_os = "wasi"))]
 #[tokio::test]
 async fn shadow_limit_merges_upstream_above_limit() {
     let (upstream, hits) = mock_upstream(UPSTREAM_SOCKET2).await;
