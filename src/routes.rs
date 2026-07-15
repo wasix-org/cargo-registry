@@ -17,6 +17,7 @@ use crate::index::{
 };
 use crate::lock::{self, LockConfig, MutationLock};
 use crate::publish::{parse_publish_body, to_index_entry};
+use crate::shadow::{self, ShadowCache};
 use crate::storage::{CrateDelivery, Expected, ObjectVersion, PutOutcome, Storage};
 
 pub const CRATES_IO_INDEX: &str = "https://index.crates.io";
@@ -46,6 +47,13 @@ pub struct AppState {
     pub auth_tokens: Vec<TokenHash>,
     /// Timing for the cross-process, crate-scoped mutation locks.
     pub lock_cfg: LockConfig,
+    /// Base URL of the upstream (crates.io) sparse index, without a trailing
+    /// slash. Used for passthrough redirects and shadow-limit merges.
+    pub upstream_index: String,
+    /// TTL caches for shadow limits and upstream index data.
+    pub shadow: ShadowCache,
+    /// Client for shadow-limit fetches from the upstream index.
+    pub http: reqwest::Client,
 }
 
 impl AppState {
@@ -55,6 +63,9 @@ impl AppState {
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth_tokens,
             lock_cfg: LockConfig::default(),
+            upstream_index: CRATES_IO_INDEX.to_owned(),
+            shadow: ShadowCache::default(),
+            http: reqwest::Client::new(),
         }
     }
 
@@ -62,11 +73,18 @@ impl AppState {
         self.lock_cfg = lock_cfg;
         self
     }
+
+    pub fn with_upstream_index(mut self, url: &str) -> Self {
+        self.upstream_index = url.trim_end_matches('/').to_owned();
+        self
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(root))
+        .route("/health", get(health))
+        .route("/list", get(list_page))
         .route("/config.json", get(config_json))
         .route("/publish/config.json", get(config_json))
         .route("/publish/{*path}", get(publish_index))
@@ -77,6 +95,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/crates/{name}/{version}/yank", delete(yank))
         .route("/api/v1/crates/{name}/{version}/unyank", put(unyank))
+        .route(
+            "/api/v1/crates/{name}/shadow-limit",
+            put(set_shadow_limit).delete(clear_shadow_limit),
+        )
+        .route("/api/v1/shadow-limits", get(list_shadow_limits))
         .fallback(get(index_or_passthrough))
         .with_state(state)
 }
@@ -119,6 +142,95 @@ async fn root(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+/// Health probe that actually exercises the storage backend: one bounded
+/// read of a fixed, content-independent key (missing is healthy — an empty
+/// registry works fine). Never carries cache headers: a CDN-served 200
+/// would mask a dead backend. Upstream (crates.io) reachability is
+/// deliberately not part of health — shadow-limit merges degrade gracefully
+/// without it.
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    match state.storage.get(shadow::LIMITS_KEY).await {
+        Ok(_) => Json(serde_json::json!({ "status": "ok", "storage": "ok" })).into_response(),
+        Err(e) => {
+            tracing::error!("health check storage read failed: {e:#}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "status": "unhealthy", "storage": "error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Human-facing inventory: every hosted crate with its fork builds and
+/// shadow limit, as a plain `<pre>` page.
+async fn list_page(State(state): State<Arc<AppState>>) -> Response {
+    let keys = match state.storage.list("index/").await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!("listing index files: {e:#}");
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
+    };
+    let mut limits = match shadow::load_limits(&state.storage).await {
+        Ok(limits) => limits,
+        Err(e) => {
+            tracing::error!("reading {}: {e:#}", shadow::LIMITS_KEY);
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
+    };
+
+    let mut crates: Vec<&str> = keys.iter().filter_map(|k| k.rsplit('/').next()).collect();
+    crates.sort_unstable();
+
+    let mut out = String::from("WASIX cargo registry — hosted fork builds\n");
+    for name in crates {
+        out.push('\n');
+        out.push_str(name);
+        match limits.remove(name) {
+            Some(limit) => out.push_str(&format!(
+                " (shadow limit {limit}: upstream serves {limit} and above)\n"
+            )),
+            None => out.push('\n'),
+        }
+        let entries = match state
+            .storage
+            .get(&format!("index/{}", index_rel_path(name)))
+            .await
+        {
+            Ok(Some(data)) => parse_index_file(&data).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for entry in entries {
+            out.push_str("    ");
+            out.push_str(&entry.vers.to_string());
+            if entry.yanked {
+                out.push_str(" (yanked)");
+            }
+            out.push('\n');
+        }
+    }
+    if !limits.is_empty() {
+        out.push_str("\nshadow limits without fork builds:\n");
+        let mut rest: Vec<_> = limits.into_iter().collect();
+        rest.sort_unstable();
+        for (name, limit) in rest {
+            out.push_str(&format!("    {name} {limit}\n"));
+        }
+    }
+
+    // Crate names and versions are charset-restricted, so `out` cannot
+    // contain markup; no escaping needed inside the <pre>.
+    (
+        [
+            (header::CACHE_CONTROL, CACHE_STATIC),
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        ],
+        format!("<!doctype html><title>WASIX cargo registry</title><pre>{out}</pre>"),
+    )
+        .into_response()
+}
+
 async fn config_json(State(state): State<Arc<AppState>>) -> Response {
     (
         [(header::CACHE_CONTROL, CACHE_STATIC)],
@@ -143,7 +255,11 @@ enum IndexMiss {
 
 /// Serves index files for crates we host; everything else is redirected to
 /// the crates.io sparse index. The registry itself never talks to crates.io.
-async fn index_or_passthrough(State(state): State<Arc<AppState>>, uri: Uri, headers: HeaderMap) -> Response {
+async fn index_or_passthrough(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     let path = uri.path().trim_start_matches('/').to_lowercase();
     serve_index(&state, &path, &headers, IndexMiss::Passthrough).await
 }
@@ -168,6 +284,13 @@ async fn serve_index(
     }
     match state.storage.get(&format!("index/{path}")).await {
         Ok(Some(data)) => {
+            // A shadow limit merges upstream versions above it into the
+            // overlay's view; the publish index stays forks-only so cargo's
+            // pre-publish duplicate check keeps seeing exactly the forks.
+            let data = match on_miss {
+                IndexMiss::Passthrough => shadow_merge(state, path, data).await,
+                IndexMiss::NotFound => data,
+            };
             let etag = format!("\"{}\"", hex::encode(Sha256::digest(&data)));
             if headers
                 .get(header::IF_NONE_MATCH)
@@ -180,7 +303,7 @@ async fn serve_index(
         }
         Ok(None) => match on_miss {
             IndexMiss::Passthrough => {
-                Redirect::temporary(&format!("{CRATES_IO_INDEX}/{path}")).into_response()
+                Redirect::temporary(&format!("{}/{path}", state.upstream_index)).into_response()
             }
             IndexMiss::NotFound => registry_error(
                 StatusCode::NOT_FOUND,
@@ -189,6 +312,146 @@ async fn serve_index(
         },
         Err(e) => {
             tracing::error!("storage error reading index {path}: {e:#}");
+            registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error")
+        }
+    }
+}
+
+/// Applies a shadow limit to a locally-served index file: fork builds stay
+/// authoritative up to the limit, upstream versions above it are merged in
+/// (fetched at most once per TTL per crate; see [`crate::shadow`]). Without
+/// a limit — or when upstream is unreachable and nothing is cached — the
+/// local file is served unchanged.
+async fn shadow_merge(state: &AppState, path: &str, data: Bytes) -> Bytes {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some(limit) = state.shadow.limit_for(&state.storage, name).await else {
+        return data;
+    };
+    let Some(upstream) = state
+        .shadow
+        .upstream_entries(&state.http, &state.upstream_index, name, path)
+        .await
+    else {
+        return data;
+    };
+    shadow::merge_index(&data, &limit, &upstream).into()
+}
+
+#[derive(serde::Deserialize)]
+struct ShadowLimitBody {
+    limit: semver::Version,
+}
+
+/// `PUT /api/v1/crates/{name}/shadow-limit` — sets the version below which
+/// fork builds shadow upstream; upstream releases at or above it show
+/// through.
+async fn set_shadow_limit(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(body) = serde_json::from_slice::<ShadowLimitBody>(&body) else {
+        return registry_error(
+            StatusCode::BAD_REQUEST,
+            r#"expected a JSON body like {"limit": "0.17.7"}"#,
+        );
+    };
+    if let Err(e) = shadow::validate_limit(&body.limit) {
+        return registry_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    mutate_shadow_limits(&state, &name, &headers, Some(body.limit)).await
+}
+
+/// `DELETE /api/v1/crates/{name}/shadow-limit` — back to full shadowing.
+async fn clear_shadow_limit(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    mutate_shadow_limits(&state, &name, &headers, None).await
+}
+
+async fn mutate_shadow_limits(
+    state: &AppState,
+    name: &str,
+    headers: &HeaderMap,
+    limit: Option<semver::Version>,
+) -> Response {
+    if let Some(resp) = check_auth(state, headers) {
+        return resp;
+    }
+    let name = name.to_lowercase();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return registry_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid crate name `{name}`"),
+        );
+    }
+
+    // The lock name contains a `.` so it can never collide with a crate's
+    // mutation lock (crate names cannot contain dots).
+    let lock = match lock::acquire(&state.storage, shadow::LIMITS_KEY, &state.lock_cfg).await {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return mutation_busy(shadow::LIMITS_KEY),
+        Err(e) => {
+            tracing::error!("acquiring shadow-limits lock: {e:#}");
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
+    };
+    let resp = async {
+        let mut limits = match shadow::load_limits(&state.storage).await {
+            Ok(limits) => limits,
+            Err(e) => {
+                tracing::error!("reading {}: {e:#}", shadow::LIMITS_KEY);
+                return registry_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "corrupt limits document",
+                );
+            }
+        };
+        let changed = match &limit {
+            Some(l) => limits.insert(name.clone(), l.clone()) != Some(l.clone()),
+            None => limits.remove(&name).is_some(),
+        };
+        if changed {
+            let rendered = match serde_json::to_vec_pretty(&limits) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("rendering shadow limits: {e:#}");
+                    return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+                }
+            };
+            if !lock.still_held().await {
+                return mutation_busy(shadow::LIMITS_KEY);
+            }
+            if let Err(e) = state.storage.put(shadow::LIMITS_KEY, rendered.into()).await {
+                tracing::error!("writing {}: {e:#}", shadow::LIMITS_KEY);
+                return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+            }
+        }
+        state.shadow.invalidate_limits();
+        match limit {
+            Some(l) => tracing::info!("shadow limit for {name} set to {l}"),
+            None => tracing::info!("shadow limit for {name} cleared"),
+        }
+        Json(serde_json::json!({ "ok": true })).into_response()
+    }
+    .await;
+    lock.release().await;
+    resp
+}
+
+/// `GET /api/v1/shadow-limits` — all configured limits, freshly read.
+async fn list_shadow_limits(State(state): State<Arc<AppState>>) -> Response {
+    match shadow::load_limits(&state.storage).await {
+        Ok(limits) => Json(limits).into_response(),
+        Err(e) => {
+            tracing::error!("reading {}: {e:#}", shadow::LIMITS_KEY);
             registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error")
         }
     }
@@ -213,7 +476,11 @@ async fn download(
         )
             .into_response();
     }
-    match state.storage.deliver_crate(&crate_key(&name, &version)).await {
+    match state
+        .storage
+        .deliver_crate(&crate_key(&name, &version))
+        .await
+    {
         Ok(Some(CrateDelivery::Bytes(data))) => (
             [
                 (header::CACHE_CONTROL, CACHE_IMMUTABLE),
@@ -343,7 +610,10 @@ async fn do_set_yanked(
         }
     }
 
-    tracing::info!("{} {name}@{vers}", if yanked { "yanked" } else { "unyanked" });
+    tracing::info!(
+        "{} {name}@{vers}",
+        if yanked { "yanked" } else { "unyanked" }
+    );
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -369,11 +639,7 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     None
 }
 
-async fn publish(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn publish(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some(resp) = check_auth(&state, &headers) {
         return resp;
     }

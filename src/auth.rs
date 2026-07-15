@@ -14,8 +14,8 @@ pub fn hash_token(token: &str) -> TokenHash {
 /// `sha256:`).
 pub fn parse_token_hash(s: &str) -> Result<TokenHash> {
     let hex_str = s.trim().strip_prefix("sha256:").unwrap_or(s.trim());
-    let bytes = hex::decode(hex_str)
-        .with_context(|| format!("token hash `{hex_str}` is not valid hex"))?;
+    let bytes =
+        hex::decode(hex_str).with_context(|| format!("token hash `{hex_str}` is not valid hex"))?;
     let Ok(hash) = bytes.try_into() else {
         bail!("token hash must be a 64-character hex SHA-256 digest");
     };
@@ -26,7 +26,7 @@ pub fn token_matches(provided: &str, accepted: &[TokenHash]) -> bool {
     // Comparing digests rather than plaintext keeps the comparison time from
     // leaking token prefixes.
     let provided = hash_token(provided);
-    accepted.iter().any(|h| *h == provided)
+    accepted.contains(&provided)
 }
 
 /// Generates a fresh token and its hash: the token goes into the publisher's

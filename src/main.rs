@@ -10,7 +10,12 @@ use wasix_cargo_registry::storage::{LocalStorage, S3Storage, Storage};
 /// Overlay cargo registry: serves WASIX crate forks, redirects everything
 /// else to crates.io.
 #[derive(Parser)]
-#[command(name = "wasix-cargo-registry", version, about, subcommand_negates_reqs = true)]
+#[command(
+    name = "wasix-cargo-registry",
+    version,
+    about,
+    subcommand_negates_reqs = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -28,6 +33,53 @@ enum Command {
     /// the server's --auth-token-hashes configuration (e.g. a Wasmer Edge app
     /// secret). The server never stores or sees the plaintext token at rest.
     GenerateToken,
+
+    /// Manage shadow limits on a running registry.
+    ///
+    /// A shadow limit for a crate makes fork builds authoritative only below
+    /// the given version: upstream (crates.io) releases at or above it show
+    /// through the overlay again. Set it to the first upstream release with
+    /// native WASIX support, so newer releases don't require redundant fork
+    /// builds.
+    #[command(subcommand)]
+    ShadowLimit(ShadowLimitCmd),
+}
+
+#[derive(Subcommand)]
+enum ShadowLimitCmd {
+    /// Set the limit: fork builds shadow upstream below LIMIT.
+    Set {
+        /// Crate name
+        name: String,
+        /// First upstream version that works on WASIX (e.g. 0.17.0);
+        /// everything below it stays shadowed by fork builds
+        limit: semver::Version,
+        #[command(flatten)]
+        conn: RegistryConn,
+    },
+    /// Remove the limit (back to full shadowing).
+    Clear {
+        /// Crate name
+        name: String,
+        #[command(flatten)]
+        conn: RegistryConn,
+    },
+    /// List all configured shadow limits.
+    List {
+        #[command(flatten)]
+        conn: RegistryConn,
+    },
+}
+
+#[derive(clap::Args)]
+struct RegistryConn {
+    /// Base URL of the registry to administer
+    #[arg(long, env = "REGISTRY_URL")]
+    registry_url: String,
+
+    /// Publish token (same one cargo publish uses). Required for mutations.
+    #[arg(long, env = "REGISTRY_TOKEN", hide_env_values = true)]
+    token: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -56,6 +108,15 @@ struct ServeArgs {
     )]
     auth_token_hashes: Vec<TokenHash>,
 
+    /// Base URL of the upstream sparse index (passthrough redirects and
+    /// shadow-limit merges)
+    #[arg(
+        long,
+        env = "REGISTRY_CRATES_IO_INDEX",
+        default_value = "https://index.crates.io"
+    )]
+    crates_io_index_url: String,
+
     /// Storage backend
     #[arg(long, env = "REGISTRY_STORAGE", value_enum, default_value = "local")]
     storage: StorageKind,
@@ -77,7 +138,11 @@ struct ServeArgs {
     s3_bucket: Option<String>,
 
     /// S3 access key ID (s3 backend)
-    #[arg(long, env = "REGISTRY_S3_ACCESS_KEY_ID", required_if_eq("storage", "s3"))]
+    #[arg(
+        long,
+        env = "REGISTRY_S3_ACCESS_KEY_ID",
+        required_if_eq("storage", "s3")
+    )]
     s3_access_key_id: Option<String>,
 
     /// S3 secret access key (s3 backend)
@@ -125,8 +190,7 @@ fn print_generated_token() -> Result<()> {
 async fn serve(args: ServeArgs) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -137,11 +201,14 @@ async fn serve(args: ServeArgs) -> Result<()> {
     // Some whenever we're serving.
     let base_url = args.base_url.clone().expect("clap enforces --base-url");
 
-    let state = Arc::new(AppState::new(
-        build_storage(&args)?,
-        base_url.clone(),
-        args.auth_token_hashes.clone(),
-    ));
+    let state = Arc::new(
+        AppState::new(
+            build_storage(&args)?,
+            base_url.clone(),
+            args.auth_token_hashes.clone(),
+        )
+        .with_upstream_index(&args.crates_io_index_url),
+    );
 
     let listener = tokio::net::TcpListener::bind(&args.listen_addr)
         .await
@@ -156,11 +223,80 @@ async fn serve(args: ServeArgs) -> Result<()> {
     Ok(())
 }
 
+/// Client side of the shadow-limit admin API.
+async fn shadow_limit(cmd: ShadowLimitCmd) -> Result<()> {
+    fn endpoint(conn: &RegistryConn, name: &str) -> String {
+        format!(
+            "{}/api/v1/crates/{name}/shadow-limit",
+            conn.registry_url.trim_end_matches('/')
+        )
+    }
+    fn token(conn: &RegistryConn) -> Result<&str> {
+        conn.token
+            .as_deref()
+            .context("a token is required (--token or REGISTRY_TOKEN)")
+    }
+    async fn check(resp: reqwest::Response) -> Result<()> {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!("registry returned {status}: {body}");
+        }
+        Ok(())
+    }
+
+    let client = reqwest::Client::new();
+    match cmd {
+        ShadowLimitCmd::Set { name, limit, conn } => {
+            let resp = client
+                .put(endpoint(&conn, &name))
+                .header("authorization", token(&conn)?)
+                .header("content-type", "application/json")
+                .body(serde_json::json!({ "limit": limit }).to_string())
+                .send()
+                .await?;
+            check(resp).await?;
+            println!("{name}: fork builds shadow upstream below {limit}; upstream versions from {limit} show through");
+        }
+        ShadowLimitCmd::Clear { name, conn } => {
+            let resp = client
+                .delete(endpoint(&conn, &name))
+                .header("authorization", token(&conn)?)
+                .send()
+                .await?;
+            check(resp).await?;
+            println!("{name}: fully shadowed again (fork builds only)");
+        }
+        ShadowLimitCmd::List { conn } => {
+            let url = format!(
+                "{}/api/v1/shadow-limits",
+                conn.registry_url.trim_end_matches('/')
+            );
+            let resp = client.get(url).send().await?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            if !status.is_success() {
+                anyhow::bail!("registry returned {status}: {body}");
+            }
+            let limits: std::collections::BTreeMap<String, semver::Version> =
+                serde_json::from_str(&body).context("parsing shadow limits")?;
+            if limits.is_empty() {
+                println!("no shadow limits configured");
+            }
+            for (name, limit) in limits {
+                println!("{name} {limit}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::GenerateToken) => print_generated_token(),
+        Some(Command::ShadowLimit(cmd)) => shadow_limit(cmd).await,
         None => serve(cli.serve).await,
     }
 }
@@ -205,12 +341,18 @@ mod tests {
         assert!(parse_serve(&["--storage", "s3"]).is_err());
         assert!(parse_serve(&["--storage", "s3", "--s3-endpoint", "http://x"]).is_err());
         let cli = parse_serve(&[
-            "--storage", "s3",
-            "--s3-endpoint", "http://x",
-            "--s3-region", "us-east-1",
-            "--s3-bucket", "b",
-            "--s3-access-key-id", "k",
-            "--s3-secret-access-key", "s",
+            "--storage",
+            "s3",
+            "--s3-endpoint",
+            "http://x",
+            "--s3-region",
+            "us-east-1",
+            "--s3-bucket",
+            "b",
+            "--s3-access-key-id",
+            "k",
+            "--s3-secret-access-key",
+            "s",
         ])
         .unwrap();
         assert!(cli.serve.storage == StorageKind::S3);

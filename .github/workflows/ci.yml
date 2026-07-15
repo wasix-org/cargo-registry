@@ -16,6 +16,33 @@ env:
   WASIX_LIBC_SYSROOT_TAG: v2026-07-03.1
 
 jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo check
+        run: cargo check --all-targets
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
   test-native:
     name: Test (native)
     runs-on: ubuntu-latest
@@ -100,7 +127,9 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: gcc
           RUST_BACKTRACE: 1
-        run: cargo wasix test --release -- --nocapture
+        # -W,--net: the shadow-limit tests bind a mock upstream index
+        # listener, so wasmer needs networking enabled.
+        run: cargo wasix test --release -W,--net -- --nocapture
 
       - name: Smoke test the binary
         run: |

@@ -77,7 +77,9 @@ async fn publish_index_serves_forks_and_404s_the_rest() {
     // Once a fork exists, its index file is served identically to the
     // overlay root's, ETag revalidation included.
     assert_eq!(
-        publish(&app, "tokio", "1.24.2+wasix.1", TOKEN).await.status(),
+        publish(&app, "tokio", "1.24.2+wasix.1", TOKEN)
+            .await
+            .status(),
         StatusCode::OK
     );
     let resp = get(&app, "/publish/to/ki/tokio").await;
@@ -106,7 +108,12 @@ async fn publish_index_serves_forks_and_404s_the_rest() {
 #[tokio::test]
 async fn non_index_paths_are_not_redirected() {
     let (app, _dir) = test_app();
-    for uri in ["/favicon.ico", "/a/b/c/d", "/xx/yy/tokio", "/index/to/ki/tokio"] {
+    for uri in [
+        "/favicon.ico",
+        "/a/b/c/d",
+        "/xx/yy/tokio",
+        "/index/to/ki/tokio",
+    ] {
         let resp = get(&app, uri).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
     }
@@ -134,7 +141,9 @@ fn cache_control(resp: &axum::response::Response) -> Option<&str> {
 async fn cdn_cache_headers() {
     let (app, _dir) = test_app();
     assert_eq!(
-        publish(&app, "tokio", "1.24.2+wasix.1", TOKEN).await.status(),
+        publish(&app, "tokio", "1.24.2+wasix.1", TOKEN)
+            .await
+            .status(),
         StatusCode::OK
     );
 
@@ -257,16 +266,22 @@ async fn non_fork_downloads_redirect_to_crates_io() {
 async fn republish_yanks_older_build_and_rejects_duplicates() {
     let (app, _dir) = test_app();
     assert_eq!(
-        publish(&app, "socket2", "0.4.9+wasix.1", TOKEN).await.status(),
+        publish(&app, "socket2", "0.4.9+wasix.1", TOKEN)
+            .await
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
-        publish(&app, "socket2", "0.4.9+wasix.2", TOKEN).await.status(),
+        publish(&app, "socket2", "0.4.9+wasix.2", TOKEN)
+            .await
+            .status(),
         StatusCode::OK
     );
     // A different upstream base version is unaffected by the yank policy.
     assert_eq!(
-        publish(&app, "socket2", "0.5.5+wasix.1", TOKEN).await.status(),
+        publish(&app, "socket2", "0.5.5+wasix.1", TOKEN)
+            .await
+            .status(),
         StatusCode::OK
     );
 
@@ -309,7 +324,9 @@ async fn republish_yanks_older_build_and_rejects_duplicates() {
 async fn etag_mismatch_returns_full_body() {
     let (app, _dir) = test_app();
     assert_eq!(
-        publish(&app, "mycrate", "1.0.0+wasix.1", TOKEN).await.status(),
+        publish(&app, "mycrate", "1.0.0+wasix.1", TOKEN)
+            .await
+            .status(),
         StatusCode::OK
     );
     let resp = app
@@ -383,8 +400,7 @@ async fn publish_recovers_from_abandoned_lock() {
         poll_interval: std::time::Duration::from_millis(10),
     };
     let state = Arc::new(
-        AppState::new(storage, BASE.to_owned(), vec![hash_token(TOKEN)])
-            .with_lock_config(lock_cfg),
+        AppState::new(storage, BASE.to_owned(), vec![hash_token(TOKEN)]).with_lock_config(lock_cfg),
     );
     let app = router(state);
 
@@ -464,4 +480,267 @@ async fn yank_and_unyank() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// Spawns a mock upstream sparse index serving `body` for every request and
+/// counting hits. Returns (base_url, hit_counter). Needs a real TCP
+/// listener: WASIX test runs must pass networking through to wasmer
+/// (`-W,--net` in CI).
+async fn mock_upstream(body: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::routing::any;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits2 = hits.clone();
+    let app = Router::new().fallback(any(move || {
+        let hits = hits2.clone();
+        async move {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            body
+        }
+    }));
+    // An ephemeral `:0` bind would be nicer, but wasmer's virtual socket
+    // layer reports `0.0.0.0:0` from local_addr, so use a fixed obscure port
+    // that works on both the host and under WASIX.
+    const MOCK_UPSTREAM_PORT: u16 = 49173;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", MOCK_UPSTREAM_PORT))
+        .await
+        .unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://127.0.0.1:{MOCK_UPSTREAM_PORT}"), hits)
+}
+
+const UPSTREAM_SOCKET2: &str = concat!(
+    r#"{"name":"socket2","vers":"0.4.0","deps":[],"cksum":"aa","features":{},"yanked":false}"#,
+    "\n",
+    r#"{"name":"socket2","vers":"0.4.9","deps":[],"cksum":"bb","features":{},"yanked":false}"#,
+    "\n",
+    r#"{"name":"socket2","vers":"0.5.0","deps":[],"cksum":"cc","features":{},"yanked":false,"v":2}"#,
+    "\n",
+    r#"{"name":"socket2","vers":"0.5.1","deps":[],"cksum":"dd","features":{},"yanked":true}"#,
+    "\n",
+);
+
+fn shadow_app(upstream_url: &str) -> (Router, tempfile::TempDir) {
+    init_tracing();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::Local(LocalStorage::new(dir.path().to_owned()).unwrap());
+    let state = Arc::new(
+        AppState::new(storage, BASE.to_owned(), vec![hash_token(TOKEN)])
+            .with_upstream_index(upstream_url),
+    );
+    (router(state), dir)
+}
+
+async fn put_shadow_limit(
+    app: &Router,
+    name: &str,
+    limit: &str,
+    token: &str,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::put(format!("/api/v1/crates/{name}/shadow-limit"))
+                .header(header::AUTHORIZATION, token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"limit":"{limit}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn shadow_limit_merges_upstream_above_limit() {
+    let (upstream, hits) = mock_upstream(UPSTREAM_SOCKET2).await;
+    let (app, _dir) = shadow_app(&upstream);
+    // A fork build exists for 0.4.9, so the crate is shadowed.
+    assert_eq!(
+        publish(&app, "socket2", "0.4.9+wasix.1", TOKEN)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Without a limit: fork builds only, upstream never contacted.
+    let body = String::from_utf8(body_bytes(get(&app, "/so/ck/socket2").await).await).unwrap();
+    assert_eq!(body.lines().count(), 1, "{body}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Requires auth.
+    let resp = put_shadow_limit(&app, "socket2", "0.4.9", "wrong-token").await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = put_shadow_limit(&app, "socket2", "0.4.9", TOKEN).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Merged view: the fork build, upstream 0.5.0 (with its extra `v` field
+    // intact) and yanked 0.5.1 — but not 0.4.0 (below the limit) and not
+    // upstream 0.4.9 (at the limit, but its base collides with a fork
+    // build, and the fork wins).
+    let body = String::from_utf8(body_bytes(get(&app, "/so/ck/socket2").await).await).unwrap();
+    assert!(body.contains("0.4.9+wasix.1"), "{body}");
+    assert!(
+        body.contains(r#""vers":"0.5.0""#) && body.contains(r#""v":2"#),
+        "{body}"
+    );
+    assert!(body.contains(r#""vers":"0.5.1""#), "{body}");
+    assert!(!body.contains(r#""vers":"0.4.0""#), "{body}");
+    assert!(
+        !body.contains(r#"{"name":"socket2","vers":"0.4.9","#),
+        "{body}"
+    );
+    assert_eq!(body.lines().count(), 3, "{body}");
+
+    // The publish index stays forks-only regardless of the limit.
+    let body =
+        String::from_utf8(body_bytes(get(&app, "/publish/so/ck/socket2").await).await).unwrap();
+    assert_eq!(body.lines().count(), 1, "{body}");
+
+    // Upstream data is cached: repeated overlay reads cost no new fetches.
+    let _ = get(&app, "/so/ck/socket2").await;
+    let _ = get(&app, "/so/ck/socket2").await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Listing shows the limit.
+    let resp = get(&app, "/api/v1/shadow-limits").await;
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(json["socket2"], "0.4.9");
+
+    // Clearing restores full shadowing immediately.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/v1/crates/socket2/shadow-limit")
+                .header(header::AUTHORIZATION, TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(get(&app, "/so/ck/socket2").await).await).unwrap();
+    assert_eq!(body.lines().count(), 1, "{body}");
+}
+
+#[tokio::test]
+async fn shadow_limit_survives_upstream_outage_gracefully() {
+    // Point at a dead upstream: merge degrades to fork-only entries.
+    let (app, _dir) = shadow_app("http://127.0.0.1:1");
+    assert_eq!(
+        publish(&app, "socket2", "0.4.9+wasix.1", TOKEN)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let resp = put_shadow_limit(&app, "socket2", "0.4.9", TOKEN).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = get(&app, "/so/ck/socket2").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert_eq!(body.lines().count(), 1, "{body}");
+}
+
+#[tokio::test]
+async fn shadow_limit_validation() {
+    let (app, _dir) = test_app();
+    // Build metadata in the limit is rejected.
+    let resp = put_shadow_limit(&app, "socket2", "0.4.9+wasix.1", TOKEN).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // Garbage bodies are rejected.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/crates/socket2/shadow-limit")
+                .header(header::AUTHORIZATION, TOKEN)
+                .body(Body::from("not json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn list_page_shows_crates_versions_and_limits() {
+    let (app, _dir) = test_app();
+    assert_eq!(
+        publish(&app, "socket2", "0.4.9+wasix.1", TOKEN)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        publish(&app, "socket2", "0.5.5+wasix.1", TOKEN)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        publish(&app, "mio", "0.8.9+wasix.1", TOKEN).await.status(),
+        StatusCode::OK
+    );
+    // Yank one build and set limits (one for a hosted crate, one without
+    // fork builds).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/v1/crates/socket2/0.4.9+wasix.1/yank")
+                .header(header::AUTHORIZATION, TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        put_shadow_limit(&app, "socket2", "0.6.0", TOKEN)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_shadow_limit(&app, "ring", "0.17.0", TOKEN)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let resp = get(&app, "/list").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    // Crates sorted, versions indented, yank and limits annotated.
+    let mio_at = body.find("\nmio\n").expect(&body);
+    let socket2_at = body.find("\nsocket2 (shadow limit 0.6.0").expect(&body);
+    assert!(mio_at < socket2_at, "{body}");
+    assert!(body.contains("    0.4.9+wasix.1 (yanked)\n"), "{body}");
+    assert!(body.contains("    0.5.5+wasix.1\n"), "{body}");
+    assert!(body.contains("    0.8.9+wasix.1\n"), "{body}");
+    assert!(
+        body.contains("shadow limits without fork builds:\n    ring 0.17.0"),
+        "{body}"
+    );
+    assert!(body.starts_with("<!doctype html>"), "{body}");
+}
+
+#[tokio::test]
+async fn health_reflects_storage_state() {
+    let (app, dir) = test_app();
+
+    // Healthy: storage reachable (the limits document may simply not exist).
+    let resp = get(&app, "/health").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(cache_control(&resp), None, "health must never be cacheable");
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(json["status"], "ok");
+
+    // Break the storage read path: a directory where the limits document
+    // lives makes the fixed-key read error out.
+    std::fs::create_dir(dir.path().join("shadow-limits.json")).unwrap();
+    let resp = get(&app, "/health").await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(json["status"], "unhealthy");
 }

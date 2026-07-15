@@ -121,7 +121,9 @@ pub fn to_index_entry(
             }
             let registry = d.registry.as_deref().filter(|r| {
                 !CRATES_IO_URLS.contains(r)
-                    && !own_index_urls.iter().any(|own| r.trim_end_matches('/') == own.trim_end_matches('/'))
+                    && !own_index_urls
+                        .iter()
+                        .any(|own| r.trim_end_matches('/') == own.trim_end_matches('/'))
             });
             Ok(IndexDep {
                 name,
