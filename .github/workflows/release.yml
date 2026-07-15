@@ -97,14 +97,17 @@ jobs:
           set -euo pipefail
           url=$(grep -oE 'Live:\s+https://\S+' deploy.log | grep -oE 'https://\S+')
           echo "deployed at: $url"
+          # /health exercises the storage backend, not just the process.
           for i in $(seq 1 20); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$url/config.json" || echo 000)
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$url/health" || echo 000)
             [ "$code" = "200" ] && break
-            echo "config.json returned $code; retrying..."
+            echo "health returned $code; retrying..."
             sleep 5
           done
           [ "$code" = "200" ]
           curl -s -m 15 "$url/config.json"
-          # Root must be healthy (Edge probes it) and passthrough must work.
+          # Root must be healthy (Edge probes it) and passthrough must work
+          # (serde is pure-Rust and WASIX-clean upstream, so it will never
+          # have fork builds — unlike tokio, which the old check used).
           test "$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$url/")" = "200"
-          test "$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$url/to/ki/tokio")" = "307"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$url/se/rd/serde")" = "307"
