@@ -22,7 +22,12 @@ pub fn init_tracing() {
 }
 
 pub async fn body_bytes(resp: axum::response::Response) -> Vec<u8> {
-    resp.into_body().collect().await.unwrap().to_bytes().to_vec()
+    resp.into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec()
 }
 
 pub fn publish_body(name: &str, vers: &str) -> Vec<u8> {
@@ -58,7 +63,12 @@ pub fn crate_tarball(name: &str, vers: &str) -> Vec<u8> {
     format!("tarball-of-{name}-{vers}").into_bytes()
 }
 
-pub async fn publish(app: &Router, name: &str, vers: &str, token: &str) -> axum::response::Response {
+pub async fn publish(
+    app: &Router,
+    name: &str,
+    vers: &str,
+    token: &str,
+) -> axum::response::Response {
     app.clone()
         .oneshot(
             Request::put("/api/v1/crates/new")

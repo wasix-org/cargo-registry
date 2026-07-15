@@ -45,12 +45,20 @@ impl Minio {
         };
         let started = Command::new("docker")
             .args([
-                "run", "-d", "--rm",
-                "--name", &minio.name,
-                "-p", &format!("127.0.0.1:{port}:9000"),
-                "-e", &format!("MINIO_ROOT_USER={ACCESS_KEY}"),
-                "-e", &format!("MINIO_ROOT_PASSWORD={SECRET_KEY}"),
-                "minio/minio", "server", "/data",
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                &minio.name,
+                "-p",
+                &format!("127.0.0.1:{port}:9000"),
+                "-e",
+                &format!("MINIO_ROOT_USER={ACCESS_KEY}"),
+                "-e",
+                &format!("MINIO_ROOT_PASSWORD={SECRET_KEY}"),
+                "minio/minio",
+                "server",
+                "/data",
             ])
             .status()
             .map(|s| s.success())
@@ -64,7 +72,10 @@ impl Minio {
         while Instant::now() < deadline {
             let bucket_ok = Command::new("docker")
                 .args([
-                    "exec", &minio.name, "sh", "-c",
+                    "exec",
+                    &minio.name,
+                    "sh",
+                    "-c",
                     &format!(
                         "mc alias set local http://127.0.0.1:9000 {ACCESS_KEY} {SECRET_KEY} \
                          && mc mb --ignore-existing local/{BUCKET}"
@@ -110,20 +121,45 @@ async fn s3_backend_end_to_end() {
     };
 
     let storage = Storage::S3(
-        S3Storage::new(&minio.endpoint(), "us-east-1", BUCKET, ACCESS_KEY, SECRET_KEY).unwrap(),
+        S3Storage::new(
+            &minio.endpoint(),
+            "us-east-1",
+            BUCKET,
+            ACCESS_KEY,
+            SECRET_KEY,
+        )
+        .unwrap(),
     );
 
     // Storage primitives: missing key, round trip, overwrite.
     assert!(storage.get("index/to/ki/tokio").await.unwrap().is_none());
-    storage.put("some/key", Bytes::from_static(b"hello")).await.unwrap();
-    assert_eq!(&storage.get("some/key").await.unwrap().unwrap()[..], b"hello");
-    storage.put("some/key", Bytes::from_static(b"world")).await.unwrap();
-    assert_eq!(&storage.get("some/key").await.unwrap().unwrap()[..], b"world");
+    storage
+        .put("some/key", Bytes::from_static(b"hello"))
+        .await
+        .unwrap();
+    assert_eq!(
+        &storage.get("some/key").await.unwrap().unwrap()[..],
+        b"hello"
+    );
+    storage
+        .put("some/key", Bytes::from_static(b"world"))
+        .await
+        .unwrap();
+    assert_eq!(
+        &storage.get("some/key").await.unwrap().unwrap()[..],
+        b"world"
+    );
 
     // Listing: missing prefix → empty; prefix-scoped keys only.
     assert!(storage.list("index/").await.unwrap().is_empty());
-    storage.put("index/to/ki/tokio", Bytes::from_static(b"{}")).await.unwrap();
-    storage.put("index/3/m/mio", Bytes::from_static(b"{}")).await.unwrap();
+    storage
+        .put("index/to/ki/tokio", Bytes::from_static(b"{}"))
+        .await
+        .unwrap();
+    storage
+        .put("index/3/m/mio", Bytes::from_static(b"{}"))
+        .await
+        .unwrap();
     let mut keys = storage.list("index/").await.unwrap();
     keys.sort();
     assert_eq!(keys, ["index/3/m/mio", "index/to/ki/tokio"]);
@@ -134,7 +170,10 @@ async fn s3_backend_end_to_end() {
     // actually serves the bytes (also exercises `+` in the object key).
     let key = "crates/x/x-1.0.0+wasix.1.crate";
     assert!(storage.deliver_crate(key).await.unwrap().is_none());
-    storage.put(key, Bytes::from_static(b"raw-tarball")).await.unwrap();
+    storage
+        .put(key, Bytes::from_static(b"raw-tarball"))
+        .await
+        .unwrap();
     match storage.deliver_crate(key).await.unwrap().unwrap() {
         CrateDelivery::Redirect(url) => {
             assert!(url.contains("X-Amz-Signature"), "not presigned: {url}");
@@ -167,7 +206,11 @@ async fn s3_backend_end_to_end() {
     let etag = etag.expect("S3 responses carry an ETag");
     assert!(matches!(
         storage
-            .put_versioned("cond/key", Bytes::from_static(b"second"), Expected::Version(etag.clone()))
+            .put_versioned(
+                "cond/key",
+                Bytes::from_static(b"second"),
+                Expected::Version(etag.clone())
+            )
             .await
             .unwrap(),
         PutOutcome::Done
@@ -175,15 +218,26 @@ async fn s3_backend_end_to_end() {
     // The old ETag no longer matches: fenced write conflicts.
     assert!(matches!(
         storage
-            .put_versioned("cond/key", Bytes::from_static(b"third"), Expected::Version(etag))
+            .put_versioned(
+                "cond/key",
+                Bytes::from_static(b"third"),
+                Expected::Version(etag)
+            )
             .await
             .unwrap(),
         PutOutcome::Conflict
     ));
-    assert_eq!(&storage.get("cond/key").await.unwrap().unwrap()[..], b"second");
+    assert_eq!(
+        &storage.get("cond/key").await.unwrap().unwrap()[..],
+        b"second"
+    );
     // Metadata + delete used by lock staleness/steal.
     assert!(storage.modified_age("cond/key").await.unwrap().is_some());
-    assert!(storage.modified_age("cond/missing").await.unwrap().is_none());
+    assert!(storage
+        .modified_age("cond/missing")
+        .await
+        .unwrap()
+        .is_none());
     storage.delete("cond/key").await.unwrap();
     assert!(storage.get("cond/key").await.unwrap().is_none());
 
@@ -193,10 +247,19 @@ async fn s3_backend_end_to_end() {
         acquire_timeout: Duration::from_millis(300),
         poll_interval: Duration::from_millis(50),
     };
-    let held = lock::acquire(&storage, "tokio", &cfg).await.unwrap().unwrap();
-    assert!(lock::acquire(&storage, "tokio", &cfg).await.unwrap().is_none());
+    let held = lock::acquire(&storage, "tokio", &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lock::acquire(&storage, "tokio", &cfg)
+        .await
+        .unwrap()
+        .is_none());
     held.release().await;
-    let reacquired = lock::acquire(&storage, "tokio", &cfg).await.unwrap().unwrap();
+    let reacquired = lock::acquire(&storage, "tokio", &cfg)
+        .await
+        .unwrap()
+        .unwrap();
     reacquired.release().await;
 
     // Full registry flow on the S3 backend: publish → index → download.

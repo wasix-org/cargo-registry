@@ -159,10 +159,7 @@ async fn list_page(State(state): State<Arc<AppState>>) -> Response {
         }
     };
 
-    let mut crates: Vec<&str> = keys
-        .iter()
-        .filter_map(|k| k.rsplit('/').next())
-        .collect();
+    let mut crates: Vec<&str> = keys.iter().filter_map(|k| k.rsplit('/').next()).collect();
     crates.sort_unstable();
 
     let mut out = String::from("WASIX cargo registry — hosted fork builds\n");
@@ -175,7 +172,11 @@ async fn list_page(State(state): State<Arc<AppState>>) -> Response {
             )),
             None => out.push('\n'),
         }
-        let entries = match state.storage.get(&format!("index/{}", index_rel_path(name))).await {
+        let entries = match state
+            .storage
+            .get(&format!("index/{}", index_rel_path(name)))
+            .await
+        {
             Ok(Some(data)) => parse_index_file(&data).unwrap_or_default(),
             _ => Vec::new(),
         };

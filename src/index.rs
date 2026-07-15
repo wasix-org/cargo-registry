@@ -223,7 +223,11 @@ mod tests {
     fn yank_policy_never_unyanks() {
         let mut broken_latest = entry("1.38.0+wasix.2");
         broken_latest.yanked = true;
-        let mut entries = vec![entry("1.38.0+wasix.1"), broken_latest, entry("1.24.2+wasix.1")];
+        let mut entries = vec![
+            entry("1.38.0+wasix.1"),
+            broken_latest,
+            entry("1.24.2+wasix.1"),
+        ];
         apply_yank_policy(&mut entries);
         // The manually yanked latest build of 1.38.0 stays yanked even though
         // the policy ran for an unrelated publish.

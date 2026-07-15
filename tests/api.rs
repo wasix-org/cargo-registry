@@ -656,11 +656,15 @@ async fn shadow_limit_validation() {
 async fn list_page_shows_crates_versions_and_limits() {
     let (app, _dir) = test_app();
     assert_eq!(
-        publish(&app, "socket2", "0.4.9+wasix.1", TOKEN).await.status(),
+        publish(&app, "socket2", "0.4.9+wasix.1", TOKEN)
+            .await
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
-        publish(&app, "socket2", "0.5.5+wasix.1", TOKEN).await.status(),
+        publish(&app, "socket2", "0.5.5+wasix.1", TOKEN)
+            .await
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
@@ -680,8 +684,18 @@ async fn list_page_shows_crates_versions_and_limits() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(put_shadow_limit(&app, "socket2", "0.6.0", TOKEN).await.status(), StatusCode::OK);
-    assert_eq!(put_shadow_limit(&app, "ring", "0.17.0", TOKEN).await.status(), StatusCode::OK);
+    assert_eq!(
+        put_shadow_limit(&app, "socket2", "0.6.0", TOKEN)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_shadow_limit(&app, "ring", "0.17.0", TOKEN)
+            .await
+            .status(),
+        StatusCode::OK
+    );
 
     let resp = get(&app, "/list").await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -697,6 +711,9 @@ async fn list_page_shows_crates_versions_and_limits() {
     assert!(body.contains("    0.4.9+wasix.1 (yanked)\n"), "{body}");
     assert!(body.contains("    0.5.5+wasix.1\n"), "{body}");
     assert!(body.contains("    0.8.9+wasix.1\n"), "{body}");
-    assert!(body.contains("shadow limits without fork builds:\n    ring 0.17.0"), "{body}");
+    assert!(
+        body.contains("shadow limits without fork builds:\n    ring 0.17.0"),
+        "{body}"
+    );
     assert!(body.starts_with("<!doctype html>"), "{body}");
 }

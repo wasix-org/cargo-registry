@@ -127,10 +127,7 @@ impl LocalStorage {
 
     fn resolve(&self, key: &str) -> Result<PathBuf> {
         let rel = Path::new(key);
-        if rel
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-        {
+        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
             bail!("invalid storage key: {key:?}");
         }
         Ok(self.root.join(rel))
@@ -145,7 +142,12 @@ impl LocalStorage {
         }
     }
 
-    async fn put_versioned(&self, key: &str, data: Bytes, expected: Expected) -> Result<PutOutcome> {
+    async fn put_versioned(
+        &self,
+        key: &str,
+        data: Bytes,
+        expected: Expected,
+    ) -> Result<PutOutcome> {
         let path = self.resolve(key)?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -306,7 +308,12 @@ impl S3Storage {
         Ok(Some((resp.bytes().await?, etag)))
     }
 
-    async fn put_versioned(&self, key: &str, data: Bytes, expected: Expected) -> Result<PutOutcome> {
+    async fn put_versioned(
+        &self,
+        key: &str,
+        data: Bytes,
+        expected: Expected,
+    ) -> Result<PutOutcome> {
         let mut action = self.bucket.put_object(Some(&self.credentials), key);
         let precondition: Option<(&str, String)> = match &expected {
             Expected::Any => None,
@@ -453,7 +460,10 @@ mod tests {
             PutOutcome::Conflict
         ));
         // The conflicting write didn't touch the content.
-        assert_eq!(&storage.get("locks/tokio").await.unwrap().unwrap()[..], b"a");
+        assert_eq!(
+            &storage.get("locks/tokio").await.unwrap().unwrap()[..],
+            b"a"
+        );
 
         // modified_age: fresh file ≈ 0, missing file = None.
         let age = storage.modified_age("locks/tokio").await.unwrap().unwrap();
@@ -477,11 +487,18 @@ mod tests {
         let storage = Storage::Local(LocalStorage::new(dir.path().to_owned()).unwrap());
         assert!(storage.get("index/to/ki/tokio").await.unwrap().is_none());
         storage
-            .put("crates/x/x-1.0.0+wasix.1.crate", Bytes::from_static(b"data"))
+            .put(
+                "crates/x/x-1.0.0+wasix.1.crate",
+                Bytes::from_static(b"data"),
+            )
             .await
             .unwrap();
         assert_eq!(
-            &storage.get("crates/x/x-1.0.0+wasix.1.crate").await.unwrap().unwrap()[..],
+            &storage
+                .get("crates/x/x-1.0.0+wasix.1.crate")
+                .await
+                .unwrap()
+                .unwrap()[..],
             b"data"
         );
         assert!(dir.path().join("crates/x/x-1.0.0+wasix.1.crate").is_file());
