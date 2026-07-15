@@ -83,6 +83,7 @@ impl AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(root))
+        .route("/list", get(list_page))
         .route("/config.json", get(config_json))
         .route("/publish/config.json", get(config_json))
         .route("/publish/{*path}", get(publish_index))
@@ -136,6 +137,74 @@ async fn root(State(state): State<Arc<AppState>>) -> Response {
              https://github.com/wasix-org/cargo-registry\n",
             base = state.base_url
         ),
+    )
+        .into_response()
+}
+
+/// Human-facing inventory: every hosted crate with its fork builds and
+/// shadow limit, as a plain `<pre>` page.
+async fn list_page(State(state): State<Arc<AppState>>) -> Response {
+    let keys = match state.storage.list("index/").await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!("listing index files: {e:#}");
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
+    };
+    let mut limits = match shadow::load_limits(&state.storage).await {
+        Ok(limits) => limits,
+        Err(e) => {
+            tracing::error!("reading {}: {e:#}", shadow::LIMITS_KEY);
+            return registry_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+        }
+    };
+
+    let mut crates: Vec<&str> = keys
+        .iter()
+        .filter_map(|k| k.rsplit('/').next())
+        .collect();
+    crates.sort_unstable();
+
+    let mut out = String::from("WASIX cargo registry — hosted fork builds\n");
+    for name in crates {
+        out.push('\n');
+        out.push_str(name);
+        match limits.remove(name) {
+            Some(limit) => out.push_str(&format!(
+                " (shadow limit {limit}: upstream serves {limit} and above)\n"
+            )),
+            None => out.push('\n'),
+        }
+        let entries = match state.storage.get(&format!("index/{}", index_rel_path(name))).await {
+            Ok(Some(data)) => parse_index_file(&data).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for entry in entries {
+            out.push_str("    ");
+            out.push_str(&entry.vers.to_string());
+            if entry.yanked {
+                out.push_str(" (yanked)");
+            }
+            out.push('\n');
+        }
+    }
+    if !limits.is_empty() {
+        out.push_str("\nshadow limits without fork builds:\n");
+        let mut rest: Vec<_> = limits.into_iter().collect();
+        rest.sort_unstable();
+        for (name, limit) in rest {
+            out.push_str(&format!("    {name} {limit}\n"));
+        }
+    }
+
+    // Crate names and versions are charset-restricted, so `out` cannot
+    // contain markup; no escaping needed inside the <pre>.
+    (
+        [
+            (header::CACHE_CONTROL, CACHE_STATIC),
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        ],
+        format!("<!doctype html><title>WASIX cargo registry</title><pre>{out}</pre>"),
     )
         .into_response()
 }

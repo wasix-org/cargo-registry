@@ -103,6 +103,15 @@ impl Storage {
             Storage::S3(s) => s.presigned_get(key).await,
         }
     }
+
+    /// All keys under `prefix` (a directory-like prefix ending in `/`),
+    /// in unspecified order. A missing prefix yields an empty list.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        match self {
+            Storage::Local(s) => s.list(prefix).await,
+            Storage::S3(s) => s.list(prefix).await,
+        }
+    }
 }
 
 pub struct LocalStorage {
@@ -208,6 +217,32 @@ impl LocalStorage {
                 .duration_since(mtime)
                 .unwrap_or(Duration::ZERO),
         ))
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        let root = self.resolve(prefix.trim_end_matches('/'))?;
+        let mut keys = Vec::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let mut entries = match tokio::fs::read_dir(&dir).await {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+            };
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                if entry.file_type().await?.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_none_or(|e| e != "tmp") {
+                    // (.tmp files are in-flight writes; see put_versioned.)
+                    let rel = path
+                        .strip_prefix(&self.root)
+                        .expect("listed path is under the root");
+                    keys.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        Ok(keys)
     }
 }
 
@@ -328,6 +363,34 @@ impl S3Storage {
                 .duration_since(modified)
                 .unwrap_or(Duration::ZERO),
         ))
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut action = self.bucket.list_objects_v2(Some(&self.credentials));
+            action.with_prefix(prefix);
+            if let Some(token) = &continuation {
+                action.with_continuation_token(token);
+            }
+            let url = action.sign(PRESIGN_TTL);
+            let body = self
+                .client
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            let parsed = rusty_s3::actions::ListObjectsV2::parse_response(&body)
+                .context("parsing ListObjectsV2 response")?;
+            keys.extend(parsed.contents.into_iter().map(|c| c.key));
+            match parsed.next_continuation_token {
+                Some(token) => continuation = Some(token),
+                None => return Ok(keys),
+            }
+        }
     }
 
     async fn presigned_get(&self, key: &str) -> Result<Option<CrateDelivery>> {

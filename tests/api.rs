@@ -651,3 +651,52 @@ async fn shadow_limit_validation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn list_page_shows_crates_versions_and_limits() {
+    let (app, _dir) = test_app();
+    assert_eq!(
+        publish(&app, "socket2", "0.4.9+wasix.1", TOKEN).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        publish(&app, "socket2", "0.5.5+wasix.1", TOKEN).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        publish(&app, "mio", "0.8.9+wasix.1", TOKEN).await.status(),
+        StatusCode::OK
+    );
+    // Yank one build and set limits (one for a hosted crate, one without
+    // fork builds).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/v1/crates/socket2/0.4.9+wasix.1/yank")
+                .header(header::AUTHORIZATION, TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(put_shadow_limit(&app, "socket2", "0.6.0", TOKEN).await.status(), StatusCode::OK);
+    assert_eq!(put_shadow_limit(&app, "ring", "0.17.0", TOKEN).await.status(), StatusCode::OK);
+
+    let resp = get(&app, "/list").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    // Crates sorted, versions indented, yank and limits annotated.
+    let mio_at = body.find("\nmio\n").expect(&body);
+    let socket2_at = body.find("\nsocket2 (shadow limit 0.6.0").expect(&body);
+    assert!(mio_at < socket2_at, "{body}");
+    assert!(body.contains("    0.4.9+wasix.1 (yanked)\n"), "{body}");
+    assert!(body.contains("    0.5.5+wasix.1\n"), "{body}");
+    assert!(body.contains("    0.8.9+wasix.1\n"), "{body}");
+    assert!(body.contains("shadow limits without fork builds:\n    ring 0.17.0"), "{body}");
+    assert!(body.starts_with("<!doctype html>"), "{body}");
+}

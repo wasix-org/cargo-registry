@@ -120,6 +120,16 @@ async fn s3_backend_end_to_end() {
     storage.put("some/key", Bytes::from_static(b"world")).await.unwrap();
     assert_eq!(&storage.get("some/key").await.unwrap().unwrap()[..], b"world");
 
+    // Listing: missing prefix → empty; prefix-scoped keys only.
+    assert!(storage.list("index/").await.unwrap().is_empty());
+    storage.put("index/to/ki/tokio", Bytes::from_static(b"{}")).await.unwrap();
+    storage.put("index/3/m/mio", Bytes::from_static(b"{}")).await.unwrap();
+    let mut keys = storage.list("index/").await.unwrap();
+    keys.sort();
+    assert_eq!(keys, ["index/3/m/mio", "index/to/ki/tokio"]);
+    storage.delete("index/to/ki/tokio").await.unwrap();
+    storage.delete("index/3/m/mio").await.unwrap();
+
     // Crate delivery: missing → None; present → presigned redirect whose URL
     // actually serves the bytes (also exercises `+` in the object key).
     let key = "crates/x/x-1.0.0+wasix.1.crate";
