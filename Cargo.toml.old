@@ -1,0 +1,86 @@
+# BOOTSTRAP FALLBACK — NOT USED BY CARGO.
+#
+# The real Cargo.toml resolves the WASIX fork stack through the overlay
+# registry this repo implements (see .cargo/config.toml), which means the
+# registry depends on a working deployment of itself to build for WASIX. If
+# the published registry is ever down or broken, this manifest (together
+# with Cargo.lock.old) builds the server the old way, straight from the
+# wasix-org git forks, with no registry involved:
+#
+#   cp Cargo.toml.old Cargo.toml
+#   cp Cargo.lock.old Cargo.lock
+#   rm .cargo/config.toml
+#   CARGO_WASIX_NO_REGISTRY_CONFIG=1 cargo wasix build --release --locked
+#
+# The env var (cargo-wasix > 0.1.29) stops cargo-wasix from writing the
+# overlay config back before the build; without it, crates.io deps would
+# resolve through the (down) registry again. There is no cargo-config-level
+# way to neutralize the replacement instead: cargo rejects any source that
+# redefines crates.io's URL, including the git index, and a self-referential
+# replace-with is a detected cycle.
+#
+# Cargo.lock.old matters as much as this file: it pins the exact fork git
+# revisions this manifest resolved against. The fork branches move (they
+# have already been reworked for registry publishing), so a fresh
+# resolution from the branches named below is NOT expected to succeed —
+# don't drop --locked or regenerate the lockfile.
+#
+# The exact `=` pins are required here: a [patch.crates-io] entry only
+# applies when it provides the highest version satisfying the requirement.
+# This pair is a snapshot from before the overlay switch; treat it as
+# frozen. If Cargo.toml changes materially, rebuild the snapshot by
+# verifying a full build with the new pair before committing it.
+
+[package]
+name = "wasix-cargo-registry"
+version = "0.1.2"
+edition = "2021"
+description = "Overlay cargo registry: serves WASIX crate forks, redirects everything else to crates.io"
+repository = "https://github.com/wasix-org/cargo-registry"
+license = "MIT"
+
+[dependencies]
+axum = "0.8"
+# Exact pins matching the wasix-org fork branches in [patch.crates-io]: the
+# patch is only used when it provides the highest version satisfying the
+# requirement, so a caret req would resolve to a newer unpatched crates.io
+# release instead. hyper/tower/libc are transitive deps pinned for the same
+# reason.
+tokio = { version = "=1.47.0", features = ["macros", "rt-multi-thread", "net", "fs", "signal"] }
+hyper = "=1.6.0"
+tower = "=0.5.2"
+libc = "=0.2.169"
+clap = { version = "4", features = ["derive", "env"] }
+# Pinned so the wasix-0.3.3 fork in [patch.crates-io] applies.
+getrandom = { version = "=0.3.3", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+httpdate = "1"
+bytes = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusty-s3 = "0.8"
+reqwest = { version = "=0.12.22", default-features = false, features = ["rustls-tls"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+
+# WASIX forks of crates that need patching to build for wasm32-wasmer-wasi.
+# Native builds use the same forks; they only add WASIX support.
+[patch.crates-io]
+libc = { git = "https://github.com/wasix-org/libc.git", branch = "wasix-0.2.169" }
+tokio = { git = "https://github.com/wasix-org/tokio.git", branch = "wasix-1.47.0" }
+hyper = { git = "https://github.com/wasix-org/hyper.git", branch = "wasix-1.6.0" }
+tower = { git = "https://github.com/wasix-org/tower.git", branch = "wasix-0.5.2" }
+tower-layer = { git = "https://github.com/wasix-org/tower.git", branch = "wasix-0.5.2" }
+tower-service = { git = "https://github.com/wasix-org/tower.git", branch = "wasix-0.5.2" }
+getrandom = { git = "https://github.com/wasix-org/getrandom.git", branch = "wasix-0.3.3" }
+# The reqwest fork wires its own TLS stack to the wasix forks (hyper-rustls,
+# rustls, tokio-rustls, webpki-roots, ring) via git dependencies.
+reqwest = { git = "https://github.com/wasix-org/reqwest.git", branch = "wasix-0.12.22" }
