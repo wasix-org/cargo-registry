@@ -145,15 +145,12 @@ streaming through the server).
 
 ## Building for WASIX
 
-The server dogfoods the fork approach: `Cargo.toml` carries the
-`[patch.crates-io]` git entries for the wasix-org forks (tokio, hyper, tower,
-libc, getrandom, reqwest — mio and socket2 come in as git dependencies of the
-tokio fork, and the reqwest fork wires its whole TLS stack — hyper-rustls,
-rustls, tokio-rustls, webpki-roots — to wasix forks the same way), with exact
-version pins on the direct dependencies. The pins matter: a `[patch]` is only
-used when it provides the highest version satisfying the requirement, so
-caret requirements would silently resolve to newer unpatched crates.io
-releases instead.
+The server dogfoods the registry itself: `.cargo/config.toml` (written by
+`cargo wasix init` and committed) routes crates.io through the overlay, so
+the WASIX forks of tokio, hyper, reqwest, and their transitive stacks
+resolve as ordinary `+wasix.N` versions — no `[patch.crates-io]` entries and
+no version pins. Native builds use the same forks; they only add WASIX
+support.
 
 Both storage backends work on WASIX, including S3 over HTTPS.
 
@@ -167,10 +164,6 @@ $ wasmer run target/wasm32-wasmer-wasi/release/wasix-cargo-registry.wasm \
     --env REGISTRY_AUTH_TOKEN_HASHES=… \
     --env REGISTRY_STORAGE_PATH=/data
 ```
-
-(`cargo wasix build` may warn that `ring v0.17.14` is incompatible — that's
-cargo-wasix's static compatibility list being out of date; ring 0.17.14
-builds and its TLS handshakes work under WASIX.)
 
 Publishing uses the standard cargo API, so fork repos just need the
 `CARGO_REGISTRIES_WASIX_INDEX`/`CARGO_REGISTRIES_WASIX_TOKEN` env vars shown
