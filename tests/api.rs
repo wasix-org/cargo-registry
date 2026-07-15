@@ -724,3 +724,23 @@ async fn list_page_shows_crates_versions_and_limits() {
     );
     assert!(body.starts_with("<!doctype html>"), "{body}");
 }
+
+#[tokio::test]
+async fn health_reflects_storage_state() {
+    let (app, dir) = test_app();
+
+    // Healthy: storage reachable (the limits document may simply not exist).
+    let resp = get(&app, "/health").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(cache_control(&resp), None, "health must never be cacheable");
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(json["status"], "ok");
+
+    // Break the storage read path: a directory where the limits document
+    // lives makes the fixed-key read error out.
+    std::fs::create_dir(dir.path().join("shadow-limits.json")).unwrap();
+    let resp = get(&app, "/health").await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(json["status"], "unhealthy");
+}

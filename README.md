@@ -261,6 +261,7 @@ cached before its publish was retried).
 
 | Endpoint | Behavior |
 |---|---|
+| `GET /health` | Storage-touching health probe; 503 when the backend is unreachable (never cached) |
 | `GET /list` | Human-readable inventory: hosted crates, fork builds, shadow limits |
 | `GET /config.json` | Sparse-registry config pointing `dl`/`api` at this server |
 | `GET /{index path}` | Fork index file, or 307 to `index.crates.io` |

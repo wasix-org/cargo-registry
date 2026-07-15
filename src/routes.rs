@@ -83,6 +83,7 @@ impl AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(root))
+        .route("/health", get(health))
         .route("/list", get(list_page))
         .route("/config.json", get(config_json))
         .route("/publish/config.json", get(config_json))
@@ -139,6 +140,26 @@ async fn root(State(state): State<Arc<AppState>>) -> Response {
         ),
     )
         .into_response()
+}
+
+/// Health probe that actually exercises the storage backend: one bounded
+/// read of a fixed, content-independent key (missing is healthy — an empty
+/// registry works fine). Never carries cache headers: a CDN-served 200
+/// would mask a dead backend. Upstream (crates.io) reachability is
+/// deliberately not part of health — shadow-limit merges degrade gracefully
+/// without it.
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    match state.storage.get(shadow::LIMITS_KEY).await {
+        Ok(_) => Json(serde_json::json!({ "status": "ok", "storage": "ok" })).into_response(),
+        Err(e) => {
+            tracing::error!("health check storage read failed: {e:#}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "status": "unhealthy", "storage": "error" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Human-facing inventory: every hosted crate with its fork builds and
