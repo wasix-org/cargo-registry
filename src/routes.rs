@@ -681,6 +681,7 @@ fn mutation_busy(name: &str) -> Response {
 
 /// Reads a crate's index file along with its version for fenced writes.
 /// `Ok(None)` means the crate has no index file yet.
+#[allow(clippy::result_large_err)] // the error is the response to send
 async fn read_index(
     storage: &Storage,
     index_key: &str,

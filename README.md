@@ -231,7 +231,7 @@ held in the storage backend itself** (`locks/{crate}`):
   S3 the index write is additionally ETag-fenced (`If-Match`) — which closes
   that race completely there. The integration tests verify the S3 provider
   actually honors conditional writes; when pointing at a new provider, make
-  sure the MinIO test suite equivalent passes against it.
+  sure the SeaweedFS test suite equivalent passes against it.
 
 Reads never take locks.
 
