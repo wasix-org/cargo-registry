@@ -53,8 +53,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Set up wasixcc
-        uses: wasix-org/wasixcc@v0.4.3
+        uses: wasix-org/wasixcc@v0.4.7
         with:
+          # The action installs the latest release by default. From 0.5.0 on, that one builds
+          # for WASIX v2 unless told otherwise.
+          version: v0.4.7
           sysroot-tag: ${{ env.WASIX_LIBC_SYSROOT_TAG }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
