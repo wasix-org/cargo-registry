@@ -57,17 +57,17 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Pull MinIO image
-        run: docker pull -q minio/minio
+      - name: Pull SeaweedFS image
+        run: docker pull -q chrislusf/seaweedfs:4.47
 
       - name: Run tests
         run: cargo test
 
-      - name: Ensure the S3/MinIO suite ran (did not skip)
+      - name: Ensure the S3/SeaweedFS suite ran (did not skip)
         run: |
           cargo test --test s3 -- --nocapture 2>&1 | tee s3-test.log
           if grep -q "SKIPPED" s3-test.log; then
-            echo "ERROR: S3 integration test skipped in CI (docker/MinIO unavailable?)" >&2
+            echo "ERROR: S3 integration test skipped in CI (docker/SeaweedFS unavailable?)" >&2
             exit 1
           fi
 

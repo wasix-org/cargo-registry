@@ -1,4 +1,4 @@
-//! Integration test for the S3 storage backend, against a throwaway MinIO
+//! Integration test for the S3 storage backend, against a throwaway SeaweedFS
 //! container. Skips (passing) when docker isn't available so the rest of the
 //! suite stays runnable everywhere.
 
@@ -16,18 +16,20 @@ use wasix_cargo_registry::lock;
 use wasix_cargo_registry::routes::{router, AppState};
 use wasix_cargo_registry::storage::{CrateDelivery, Expected, PutOutcome, S3Storage, Storage};
 
+/// Keep in sync with the image pulled in `.github/workflows/ci.yml`.
+const IMAGE: &str = "chrislusf/seaweedfs:4.47";
 const ACCESS_KEY: &str = "test-access-key";
 const SECRET_KEY: &str = "test-secret-key";
 const BUCKET: &str = "test-registry";
 
-struct Minio {
+struct SeaweedFs {
     name: String,
     port: u16,
 }
 
-impl Minio {
-    /// Starts a MinIO container with a fresh bucket. Returns `None` when
-    /// docker is unavailable or MinIO can't be brought up.
+impl SeaweedFs {
+    /// Starts a SeaweedFS container with a fresh bucket. Returns `None` when
+    /// docker is unavailable or SeaweedFS can't be brought up.
     fn try_start() -> Option<Self> {
         let docker_ok = Command::new("docker")
             .arg("version")
@@ -39,8 +41,8 @@ impl Minio {
         }
 
         let port = free_port();
-        let minio = Self {
-            name: format!("wasix-registry-test-minio-{port}"),
+        let seaweedfs = Self {
+            name: format!("wasix-registry-test-seaweedfs-{port}"),
             port,
         };
         let started = Command::new("docker")
@@ -49,16 +51,20 @@ impl Minio {
                 "-d",
                 "--rm",
                 "--name",
-                &minio.name,
+                &seaweedfs.name,
                 "-p",
                 &format!("127.0.0.1:{port}:9000"),
                 "-e",
-                &format!("MINIO_ROOT_USER={ACCESS_KEY}"),
+                &format!("AWS_ACCESS_KEY_ID={ACCESS_KEY}"),
                 "-e",
-                &format!("MINIO_ROOT_PASSWORD={SECRET_KEY}"),
-                "minio/minio",
-                "server",
-                "/data",
+                &format!("AWS_SECRET_ACCESS_KEY={SECRET_KEY}"),
+                IMAGE,
+                "mini",
+                "-dir=/data",
+                "-ip.bind=0.0.0.0",
+                "-s3.port=9000",
+                "-master.telemetry=false",
+                &format!("-bucket={BUCKET}"),
             ])
             .status()
             .map(|s| s.success())
@@ -66,26 +72,27 @@ impl Minio {
         if !started {
             return None;
         }
-        // `mc` fails until the server is ready, so retrying it doubles as the
-        // readiness probe.
+        // The server creates the bucket after it starts to answer `/healthz`,
+        // so the readiness probe is a signed request for the bucket.
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             let bucket_ok = Command::new("docker")
                 .args([
                     "exec",
-                    &minio.name,
-                    "sh",
-                    "-c",
-                    &format!(
-                        "mc alias set local http://127.0.0.1:9000 {ACCESS_KEY} {SECRET_KEY} \
-                         && mc mb --ignore-existing local/{BUCKET}"
-                    ),
+                    &seaweedfs.name,
+                    "curl",
+                    "-f",
+                    "--aws-sigv4",
+                    "aws:amz:us-east-1:s3",
+                    "-u",
+                    &format!("{ACCESS_KEY}:{SECRET_KEY}"),
+                    &format!("http://127.0.0.1:9000/{BUCKET}"),
                 ])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             if bucket_ok {
-                return Some(minio);
+                return Some(seaweedfs);
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -97,7 +104,7 @@ impl Minio {
     }
 }
 
-impl Drop for Minio {
+impl Drop for SeaweedFs {
     fn drop(&mut self) {
         let _ = Command::new("docker")
             .args(["stop", "-t", "1", &self.name])
@@ -115,14 +122,14 @@ fn free_port() -> u16 {
 
 #[tokio::test]
 async fn s3_backend_end_to_end() {
-    let Some(minio) = Minio::try_start() else {
-        eprintln!("SKIPPED s3_backend_end_to_end: docker/MinIO unavailable");
+    let Some(seaweedfs) = SeaweedFs::try_start() else {
+        eprintln!("SKIPPED s3_backend_end_to_end: docker/SeaweedFS unavailable");
         return;
     };
 
     let storage = Storage::S3(
         S3Storage::new(
-            &minio.endpoint(),
+            &seaweedfs.endpoint(),
             "us-east-1",
             BUCKET,
             ACCESS_KEY,
